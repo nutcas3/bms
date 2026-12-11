@@ -1,0 +1,254 @@
+use bms_hal::{
+    CellMeasurement, DeciCelsius, MeasurementFrame, MilliAmps, MilliVolts, Milliseconds,
+    PercentMilli,
+};
+
+use crate::balance::plan_balancing;
+use crate::estimate::{PowerLimits, SocEstimator, lookup_ocv, power_limits};
+use crate::fault::{FaultKind, FaultManager};
+use crate::profiles;
+use crate::state::BmsCommand;
+use crate::telemetry::{charger_command_frame, encode_fast_frame};
+use crate::{BmsEngine, Chemistry, PackState};
+
+fn frame(config_cells: usize, voltages: &[i32], now: u64) -> MeasurementFrame {
+    let mut frame = MeasurementFrame::new(Milliseconds(now), now as u32);
+    for index in 0..config_cells {
+        let mv = voltages.get(index).copied().unwrap_or(3_300);
+        frame
+            .cells
+            .push(CellMeasurement::valid(MilliVolts(mv)))
+            .ok()
+            .unwrap();
+    }
+    frame.temperatures.push(DeciCelsius(250)).ok().unwrap();
+    frame.pack_voltage = Some(MilliVolts(
+        voltages.iter().take(config_cells).sum::<i32>()
+            + 3_300 * (config_cells - voltages.len()) as i32,
+    ));
+    frame.link_voltage = Some(MilliVolts(0));
+    frame.current = Some(MilliAmps(0));
+    frame
+}
+
+#[test]
+fn profiles_are_valid_and_cover_requested_topologies() {
+    let lfp = profiles::lfp_16s_48v();
+    let liion = profiles::liion_32s_ev();
+    let formula = profiles::formula_hv_7x16_nmc();
+    assert_eq!(lfp.series_count, 16);
+    assert_eq!(liion.series_count, 32);
+    assert_eq!(formula.series_count, 112);
+    assert_eq!(formula.segment_count(), 7);
+    lfp.validate().unwrap();
+    liion.validate().unwrap();
+    formula.validate().unwrap();
+}
+
+#[test]
+fn lfp_ocv_table_has_flat_region_anchors() {
+    assert_eq!(lookup_ocv(Chemistry::Lfp, MilliVolts(2_500)).raw(), 0);
+    assert_eq!(lookup_ocv(Chemistry::Lfp, MilliVolts(3_650)).raw(), 100_000);
+    let low = lookup_ocv(Chemistry::Lfp, MilliVolts(3_250)).raw();
+    assert!(low > 20_000 && low < 80_000);
+}
+
+#[test]
+fn fault_manager_trips_cell_overvoltage_after_debounce() {
+    let config = profiles::synthetic_test();
+    let mut manager = FaultManager::default();
+    let mut values = [3_300, 3_300, 3_300, 4_300];
+    let f0 = frame(config.series_count, &values, 0);
+    assert!(
+        !manager
+            .evaluate(&config, &f0, Milliseconds(0))
+            .contains(FaultKind::CellOverVoltage)
+    );
+    values[3] = 4_300;
+    let f1 = frame(config.series_count, &values, 10);
+    assert!(
+        manager
+            .evaluate(&config, &f1, Milliseconds(10))
+            .contains(FaultKind::CellOverVoltage)
+    );
+}
+
+#[test]
+fn precharge_completes_and_enters_active_state() {
+    let config = profiles::synthetic_test();
+    let mut engine = BmsEngine::new(config.clone()).unwrap();
+    let values = [3_300, 3_300, 3_300, 3_300];
+    let mut f = frame(config.series_count, &values, 0);
+    let out0 = engine.step(&f, BmsCommand::None, Milliseconds(0));
+    assert_eq!(out0.state, PackState::SelfTest);
+    let out1 = engine.step(&f, BmsCommand::None, Milliseconds(1));
+    assert_eq!(out1.state, PackState::Standby);
+    let out2 = engine.step(&f, BmsCommand::RequestEnable, Milliseconds(2));
+    assert_eq!(out2.state, PackState::Precharge);
+    assert!(out2.contactor_command.negative_closed);
+    let out3 = engine.step(&f, BmsCommand::None, Milliseconds(3));
+    assert!(out3.contactor_command.precharge_closed);
+    f.link_voltage = Some(MilliVolts(12_000));
+    let out4 = engine.step(&f, BmsCommand::None, Milliseconds(4));
+    assert_eq!(out4.state, PackState::ActiveDischarge);
+    assert!(out4.contactor_command.main_positive_closed);
+    assert!(!out4.contactor_command.precharge_closed);
+}
+
+#[test]
+fn balancing_mask_selects_high_cells_without_adjacent_pairs() {
+    let config = profiles::synthetic_test();
+    let values = [3_300, 3_340, 3_350, 3_300];
+    let f = frame(config.series_count, &values, 0);
+    let mask = plan_balancing(&config, &f, crate::FaultSet::NONE, PackState::Standby);
+    assert!(mask.get(1));
+    assert!(!mask.get(2), "adjacent cell should be suppressed");
+    assert!(!mask.get(0));
+}
+
+#[test]
+fn coulomb_counting_decreases_soc_on_discharge() {
+    let config = profiles::synthetic_test();
+    let mut estimator = SocEstimator::new(PercentMilli::clamped(50_000));
+    let values = [3_300, 3_300, 3_300, 3_300];
+    let mut f = frame(config.series_count, &values, 0);
+    f.current = Some(MilliAmps(10_000));
+    estimator.update(&config, &f, Milliseconds(0));
+    estimator.update(&config, &f, Milliseconds(3_600_000));
+    assert!(estimator.soc().raw() < 50_000);
+}
+
+#[test]
+fn power_limits_taper_near_voltage_limits() {
+    let config = profiles::synthetic_test();
+    let values = [2_850, 4_150, 3_300, 3_300];
+    let f = frame(config.series_count, &values, 0);
+    let limits = power_limits(&config, &f, PercentMilli::clamped(50_000));
+    assert!(limits.discharge < config.protection.max_discharge_current);
+    assert!(limits.charge < config.protection.max_charge_current);
+}
+
+#[test]
+fn telemetry_encoding_is_deterministic() {
+    let config = profiles::synthetic_test();
+    let mut engine = BmsEngine::new(config.clone()).unwrap();
+    let values = [3_300, 3_300, 3_300, 3_300];
+    let f = frame(config.series_count, &values, 0);
+    let out = engine.step(&f, BmsCommand::None, Milliseconds(0));
+    assert_eq!(
+        encode_fast_frame(&out.telemetry),
+        encode_fast_frame(&out.telemetry)
+    );
+    let charger = crate::telemetry::charger_target(&config, PowerLimits::default().charge, false);
+    assert_eq!(charger_command_frame(charger)[4], 1);
+}
+
+#[test]
+fn voltage_faults_use_independent_recovery_hysteresis() {
+    let config = profiles::synthetic_test();
+    let mut manager = FaultManager::default();
+    let mut values = [3_300, 3_300, 3_300, 4_300];
+    let f0 = frame(config.series_count, &values, 0);
+    manager.evaluate(&config, &f0, Milliseconds(0));
+    let f1 = frame(config.series_count, &values, 10);
+    assert!(
+        manager
+            .evaluate(&config, &f1, Milliseconds(10))
+            .contains(FaultKind::CellOverVoltage)
+    );
+
+    // 4100 mV is below the 4200 mV trip point but above the 4080 mV recovery
+    // threshold, so the active fault must not flap off immediately.
+    values[3] = 4_100;
+    let f2 = frame(config.series_count, &values, 20);
+    assert!(
+        manager
+            .evaluate(&config, &f2, Milliseconds(20))
+            .contains(FaultKind::CellOverVoltage)
+    );
+
+    values[3] = 4_000;
+    let f3 = frame(config.series_count, &values, 30);
+    assert!(
+        manager
+            .evaluate(&config, &f3, Milliseconds(30))
+            .contains(FaultKind::CellOverVoltage),
+        "recovery debounce should still be running"
+    );
+    let f4 = frame(config.series_count, &values, 40);
+    assert!(
+        !manager
+            .evaluate(&config, &f4, Milliseconds(40))
+            .contains(FaultKind::CellOverVoltage)
+    );
+}
+
+#[test]
+fn external_recoverable_latch_can_clear_but_weld_cannot() {
+    let mut manager = FaultManager::default();
+    manager.raise_external(FaultKind::PrechargeTimeout);
+    assert!(manager.latched.contains(FaultKind::PrechargeTimeout));
+    manager.clear_recoverable_latches();
+    assert!(!manager.latched.contains(FaultKind::PrechargeTimeout));
+
+    manager.raise_external(FaultKind::WeldedContactor);
+    manager.clear_recoverable_latches();
+    assert!(manager.latched.contains(FaultKind::WeldedContactor));
+}
+
+#[test]
+fn faulted_engine_zeroes_power_limits_and_opens_contactors() {
+    let config = profiles::synthetic_test();
+    let mut engine = BmsEngine::new(config.clone()).unwrap();
+    let mut values = [3_300, 3_300, 3_300, 3_300];
+    let mut f = frame(config.series_count, &values, 0);
+    engine.step(&f, BmsCommand::None, Milliseconds(0));
+    engine.step(&f, BmsCommand::None, Milliseconds(1));
+    engine.step(&f, BmsCommand::RequestEnable, Milliseconds(2));
+    engine.step(&f, BmsCommand::None, Milliseconds(3));
+    f.link_voltage = Some(MilliVolts(12_000));
+    let active = engine.step(&f, BmsCommand::None, Milliseconds(4));
+    assert_eq!(active.state, PackState::ActiveDischarge);
+
+    values[0] = 4_300;
+    let f5 = frame(config.series_count, &values, 5);
+    engine.step(&f5, BmsCommand::None, Milliseconds(5));
+    let f15 = frame(config.series_count, &values, 15);
+    let faulted = engine.step(&f15, BmsCommand::None, Milliseconds(15));
+    assert_eq!(faulted.state, PackState::FaultLatched);
+    assert_eq!(faulted.contactor_command, bms_hal::ContactorCommand::OPEN);
+    assert_eq!(faulted.power_limits, PowerLimits::ZERO);
+}
+
+#[test]
+fn internal_resistance_uses_milliohm_scaling() {
+    let config = profiles::synthetic_test();
+    let mut estimator = SocEstimator::new(PercentMilli::clamped(50_000));
+    let values_high = [3_300, 3_300, 3_300, 3_300];
+    let mut f0 = frame(config.series_count, &values_high, 0);
+    f0.current = Some(MilliAmps(0));
+    estimator.update(&config, &f0, Milliseconds(0));
+
+    let values_low = [3_200, 3_200, 3_200, 3_200];
+    let mut f1 = frame(config.series_count, &values_low, 10);
+    f1.current = Some(MilliAmps(10_000));
+    estimator.update(&config, &f1, Milliseconds(10));
+
+    assert_eq!(
+        estimator
+            .state_of_health()
+            .internal_resistance
+            .map(|r| r.raw()),
+        Some(10)
+    );
+}
+
+#[test]
+fn invalid_measurements_disable_balancing() {
+    let config = profiles::synthetic_test();
+    let values = [3_300, 3_350, 3_300, 3_300];
+    let mut f = frame(config.series_count, &values, 0);
+    f.cells[1].valid = false;
+    let mask = plan_balancing(&config, &f, crate::FaultSet::NONE, PackState::Charging);
+    assert_eq!(mask.enabled_count(), 0);
+}

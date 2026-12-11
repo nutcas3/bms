@@ -1,0 +1,238 @@
+use bms_hal::{MeasurementFrame, MilliAmps, MilliOhms, MilliVolts, Milliseconds, PercentMilli};
+
+use crate::config::{Chemistry, PackConfig};
+use crate::stats::collect;
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PowerLimits {
+    pub charge: MilliAmps,
+    pub discharge: MilliAmps,
+}
+
+impl PowerLimits {
+    pub const ZERO: Self = Self {
+        charge: MilliAmps::ZERO,
+        discharge: MilliAmps::ZERO,
+    };
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct StateOfHealth {
+    pub capacity_percent: PercentMilli,
+    pub internal_resistance: Option<MilliOhms>,
+}
+
+impl Default for StateOfHealth {
+    fn default() -> Self {
+        Self {
+            capacity_percent: PercentMilli::FULL,
+            internal_resistance: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SocEstimator {
+    soc: PercentMilli,
+    integrated_mas: i64,
+    last_update: Option<Milliseconds>,
+    rest_since: Option<Milliseconds>,
+    internal_resistance: Option<MilliOhms>,
+    last_current: Option<MilliAmps>,
+    last_average_voltage: Option<MilliVolts>,
+}
+
+impl SocEstimator {
+    pub fn new(initial_soc: PercentMilli) -> Self {
+        Self {
+            soc: initial_soc,
+            integrated_mas: 0,
+            last_update: None,
+            rest_since: None,
+            internal_resistance: None,
+            last_current: None,
+            last_average_voltage: None,
+        }
+    }
+
+    pub fn soc(&self) -> PercentMilli {
+        self.soc
+    }
+
+    pub fn set_soc(&mut self, soc: PercentMilli) {
+        self.soc = PercentMilli::clamped(soc.raw());
+        self.integrated_mas = 0;
+    }
+
+    pub fn state_of_health(&self) -> StateOfHealth {
+        StateOfHealth {
+            capacity_percent: PercentMilli::FULL,
+            internal_resistance: self.internal_resistance,
+        }
+    }
+
+    pub fn update(&mut self, config: &PackConfig, frame: &MeasurementFrame, now: Milliseconds) {
+        let dt = self
+            .last_update
+            .map(|last| now.raw().saturating_sub(last.raw()))
+            .unwrap_or(0);
+        self.last_update = Some(now);
+
+        let current = frame.current.unwrap_or(MilliAmps::ZERO);
+        if dt > 0 {
+            self.integrated_mas = self
+                .integrated_mas
+                .saturating_add(current.raw() as i64 * dt as i64);
+            let units_per_percent_milli =
+                config.estimator.capacity_mah as i64 * 3_600_000i64 / 100_000i64;
+            if units_per_percent_milli > 0 {
+                let delta = self.integrated_mas / units_per_percent_milli;
+                if delta != 0 {
+                    self.soc = PercentMilli::clamped(self.soc.raw() - delta as i32);
+                    self.integrated_mas -= delta * units_per_percent_milli;
+                }
+            }
+        }
+
+        let magnitude = current.raw().abs();
+        if magnitude <= config.estimator.rest_current_threshold.raw() {
+            let since = self.rest_since.unwrap_or(now);
+            self.rest_since = Some(since);
+            if now.raw().saturating_sub(since.raw()) >= config.estimator.rest_time_ms as u64 {
+                self.apply_ocv_correction(config, frame);
+            }
+        } else {
+            self.rest_since = None;
+        }
+
+        self.estimate_resistance(frame, current);
+    }
+
+    fn apply_ocv_correction(&mut self, config: &PackConfig, frame: &MeasurementFrame) {
+        let Some(stats) = collect(frame) else {
+            return;
+        };
+        let average_mv = stats.sum_cell_voltage.raw() / config.series_count as i32;
+        let average = MilliVolts(average_mv);
+        if config.chemistry == Chemistry::Lfp && (3_200..=3_350).contains(&average_mv) {
+            return;
+        }
+        let ocv_soc = lookup_ocv(config.chemistry, average);
+        let diff = ocv_soc.raw() - self.soc.raw();
+        let correction = diff * config.estimator.ocv_correction_percent as i32 / 100;
+        self.soc = PercentMilli::clamped(self.soc.raw() + correction);
+    }
+
+    fn estimate_resistance(&mut self, frame: &MeasurementFrame, current: MilliAmps) {
+        let Some(stats) = collect(frame) else {
+            return;
+        };
+        let avg_mv = stats.sum_cell_voltage.raw() / frame.cells.len().max(1) as i32;
+        let avg = MilliVolts(avg_mv);
+        if let (Some(last_i), Some(last_v)) = (self.last_current, self.last_average_voltage) {
+            let di = current.raw() - last_i.raw();
+            if di.abs() >= 5_000 {
+                let dv = last_v.raw() - avg.raw();
+                let resistance = (dv as i64 * 1_000i64 / di as i64).unsigned_abs() as i32;
+                if (0..10_000).contains(&resistance) {
+                    self.internal_resistance = Some(MilliOhms(resistance));
+                }
+            }
+        }
+        self.last_current = Some(current);
+        self.last_average_voltage = Some(avg);
+    }
+}
+
+fn lookup_table(table: &[(i32, i32)], voltage_mv: i32) -> PercentMilli {
+    if voltage_mv <= table[0].0 {
+        return PercentMilli::clamped(table[0].1);
+    }
+    for window in table.windows(2) {
+        let (v0, s0) = window[0];
+        let (v1, s1) = window[1];
+        if voltage_mv <= v1 {
+            let span = v1 - v0;
+            let offset = voltage_mv - v0;
+            return PercentMilli::clamped(s0 + (s1 - s0) * offset / span);
+        }
+    }
+    PercentMilli::clamped(table[table.len() - 1].1)
+}
+
+pub fn lookup_ocv(chemistry: Chemistry, voltage: MilliVolts) -> PercentMilli {
+    const LFP: &[(i32, i32)] = &[
+        (2_500, 0),
+        (3_000, 10_000),
+        (3_200, 20_000),
+        (3_300, 80_000),
+        (3_400, 90_000),
+        (3_500, 96_000),
+        (3_650, 100_000),
+    ];
+    const NMC: &[(i32, i32)] = &[
+        (3_000, 0),
+        (3_300, 10_000),
+        (3_600, 30_000),
+        (3_800, 55_000),
+        (4_000, 85_000),
+        (4_200, 100_000),
+    ];
+    const LIION: &[(i32, i32)] = &[
+        (2_800, 0),
+        (3_200, 10_000),
+        (3_600, 35_000),
+        (3_850, 65_000),
+        (4_050, 90_000),
+        (4_200, 100_000),
+    ];
+    match chemistry {
+        Chemistry::Lfp => lookup_table(LFP, voltage.raw()),
+        Chemistry::Nmc => lookup_table(NMC, voltage.raw()),
+        Chemistry::LiIon | Chemistry::Custom => lookup_table(LIION, voltage.raw()),
+    }
+}
+
+pub fn power_limits(
+    config: &PackConfig,
+    frame: &MeasurementFrame,
+    soc: PercentMilli,
+) -> PowerLimits {
+    let mut charge = config.protection.max_charge_current.raw() as i64;
+    let mut discharge = config.protection.max_discharge_current.raw() as i64;
+
+    if let Some(stats) = collect(frame) {
+        let charge_headroom = config.protection.cell_ov.raw() - stats.max_cell.raw();
+        if charge_headroom < 200 {
+            charge = charge * charge_headroom.max(0) as i64 / 200;
+        }
+        let discharge_headroom = stats.min_cell.raw() - config.protection.cell_uv.raw();
+        if discharge_headroom < 200 {
+            discharge = discharge * discharge_headroom.max(0) as i64 / 200;
+        }
+        if let Some(max_temp) = stats.max_temp {
+            let temp_headroom = config.protection.max_temp.raw() - max_temp.raw();
+            if temp_headroom < 100 {
+                let scale = temp_headroom.max(0) as i64;
+                charge = charge * scale / 100;
+                discharge = discharge * scale / 100;
+            }
+        }
+    }
+
+    if soc.raw() >= 98_000 {
+        charge = 0;
+    }
+    if soc.raw() <= 2_000 {
+        discharge = 0;
+    }
+
+    PowerLimits {
+        charge: MilliAmps(
+            charge.clamp(0, config.protection.max_charge_current.raw() as i64) as i32,
+        ),
+        discharge: MilliAmps(
+            discharge.clamp(0, config.protection.max_discharge_current.raw() as i64) as i32,
+        ),
+    }
+}
