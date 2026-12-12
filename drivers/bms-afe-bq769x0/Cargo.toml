@@ -1,0 +1,8 @@
+[package]
+name = "bms-afe-bq769x0"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bms-hal = { path = "../../crates/bms-hal" }
+embedded-hal = "1.0"

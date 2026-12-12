@@ -1,0 +1,21 @@
+[package]
+name = "bms-firmware-stm32g474"
+version = "0.1.0"
+edition = "2024"
+build = "build.rs"
+
+[dependencies]
+
+[target.'cfg(all(target_arch = "arm", target_os = "none"))'.dependencies]
+bms-core = { path = "../../crates/bms-core" }
+bms-hal = { path = "../../crates/bms-hal" }
+cortex-m = { version = "0.7.7", features = ["critical-section-single-core"] }
+cortex-m-rt = "0.7.5"
+defmt = "1.0.1"
+defmt-rtt = "1.0.0"
+panic-probe = { version = "1.0.0", features = ["print-defmt"] }
+embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread", "executor-interrupt", "defmt"] }
+embassy-stm32 = { version = "0.6.0", features = ["defmt", "stm32g474re", "unstable-pac", "memory-x", "time-driver-tim2", "single-bank"] }
+embassy-time = { version = "0.5.1", features = ["defmt", "defmt-timestamp-uptime", "tick-hz-32_768"] }
+embassy-sync = { version = "0.8.0", features = ["defmt"] }
+
