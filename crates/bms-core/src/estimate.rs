@@ -87,11 +87,11 @@ impl SocEstimator {
         let charge_mah = self.charge_throughput_mas / 3_600_000;
         let discharge_mah = self.discharge_throughput_mas / 3_600_000;
         let capacity = config.estimator.capacity_mah as u64 * config.parallel_count.max(1) as u64;
-        let cycles = if capacity > 0 {
-            (discharge_mah * 1_000 / capacity).min(u32::MAX as u64) as u32
-        } else {
-            0
-        };
+        let cycles = discharge_mah
+            .checked_mul(1_000)
+            .and_then(|scaled| scaled.checked_div(capacity))
+            .unwrap_or(0)
+            .min(u32::MAX as u64) as u32;
         BatteryStatistics {
             charge_throughput_mah: charge_mah,
             discharge_throughput_mah: discharge_mah,
@@ -111,7 +111,7 @@ impl SocEstimator {
             self.integrated_mas = self
                 .integrated_mas
                 .saturating_add(current.raw() as i64 * dt as i64);
-            let throughput = (current.raw().abs() as u64).saturating_mul(dt);
+            let throughput = current.raw().unsigned_abs() as u64 * dt;
             if current.raw() < 0 {
                 self.charge_throughput_mas = self.charge_throughput_mas.saturating_add(throughput);
             } else if current.raw() > 0 {
