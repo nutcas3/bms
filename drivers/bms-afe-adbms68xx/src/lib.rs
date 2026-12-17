@@ -16,6 +16,47 @@ pub const RDAUXB: [u8; 2] = [0x00, 0x0E];
 pub const ADCV: [u8; 2] = [0x02, 0x60];
 pub const ADAX: [u8; 2] = [0x04, 0x80];
 pub const PLADC: [u8; 2] = [0x07, 0x14];
+pub const RDCVE: [u8; 2] = [0x00, 0x09];
+pub const RDCVF: [u8; 2] = [0x00, 0x0B];
+pub const WRPWMA: [u8; 2] = [0x00, 0x20];
+pub const RDPWMA: [u8; 2] = [0x00, 0x22];
+pub const WRPWMB: [u8; 2] = [0x00, 0x23];
+pub const RDPWMB: [u8; 2] = [0x00, 0x24];
+
+/// Time the isoSPI/daisy chain requires to wake from idle before commands are
+/// accepted. The datasheet value depends on the isoSPI link state; this
+/// conservative constant covers the worst-case core wake time of the family.
+pub const WAKEUP_READY_US: u32 = 300;
+/// Typical total conversion time for the cell channels in the normal
+/// (non-fast) ADC mode of the family. Poll with PLADC in production firmware.
+pub const ADC_CONVERSION_TIME_US: u32 = 2_000;
+
+/// Channel count and register-group layout of a monitor variant. The family
+/// shares the command set; variants differ in how many cell register groups
+/// exist per device.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DeviceVariant {
+    /// 12-channel devices (LTC6811/ADBMS6811/ADBMS6830 style): groups A-D.
+    TwelveChannel,
+    /// 18-channel devices (LTC6813/ADBMS6818 style): groups A-F.
+    EighteenChannel,
+}
+
+impl DeviceVariant {
+    pub const fn cells_per_device(self) -> usize {
+        match self {
+            Self::TwelveChannel => 12,
+            Self::EighteenChannel => 18,
+        }
+    }
+
+    pub const fn cell_groups(self) -> &'static [[u8; 2]] {
+        match self {
+            Self::TwelveChannel => &[RDCVA, RDCVB, RDCVC, RDCVD],
+            Self::EighteenChannel => &[RDCVA, RDCVB, RDCVC, RDCVD, RDCVE, RDCVF],
+        }
+    }
+}
 
 /// Computes the 15-bit packet error code used by LTC/ADBMS battery monitors.
 /// The returned 16-bit word has the required zero bit appended at the LSB.
@@ -102,6 +143,20 @@ pub fn encode_config(uv_mv: u16, ov_mv: u16, discharge_bits: u16) -> [u8; 6] {
     ]
 }
 
+/// Encodes per-cell PWM discharge duty nibbles for one half of a device.
+/// Six cells use three register bytes with two 4-bit duty values per byte,
+/// low nibble first, matching the family PWMA/PWMB layout. Duty values are
+/// clamped to the 0-15 range the hardware supports.
+pub fn encode_pwm_half(duty: &[u8]) -> [u8; 3] {
+    let mut out = [0u8; 3];
+    for (pair, byte) in out.iter_mut().enumerate() {
+        let lo = duty.get(pair * 2).copied().unwrap_or(0) & 0x0f;
+        let hi = duty.get(pair * 2 + 1).copied().unwrap_or(0) & 0x0f;
+        *byte = lo | (hi << 4);
+    }
+    out
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum AdbmsError<E> {
     Spi(E),
@@ -112,6 +167,10 @@ pub struct Adbms68xx<SPI> {
     spi: SPI,
     pub uv_mv: u16,
     pub ov_mv: u16,
+    pub variant: DeviceVariant,
+    /// Number of devices in the daisy chain. Buffers for chained reads are
+    /// sized as 8 bytes per device per register group.
+    pub device_count: usize,
 }
 
 impl<SPI> Adbms68xx<SPI> {
@@ -120,11 +179,25 @@ impl<SPI> Adbms68xx<SPI> {
             spi,
             uv_mv: 3_000,
             ov_mv: 4_200,
+            variant: DeviceVariant::TwelveChannel,
+            device_count: 1,
         }
     }
 
     pub fn with_thresholds(spi: SPI, uv_mv: u16, ov_mv: u16) -> Self {
-        Self { spi, uv_mv, ov_mv }
+        Self {
+            spi,
+            uv_mv,
+            ov_mv,
+            variant: DeviceVariant::TwelveChannel,
+            device_count: 1,
+        }
+    }
+
+    pub fn with_chain(mut self, variant: DeviceVariant, device_count: usize) -> Self {
+        self.variant = variant;
+        self.device_count = device_count.max(1);
+        self
     }
 
     pub fn release(self) -> SPI {
@@ -184,6 +257,76 @@ where
         frame[10..12].copy_from_slice(&config_pec);
         self.spi.write(&frame).map_err(AdbmsError::Spi)
     }
+
+    /// Writes one PWM half-register (WRPWMA/WRPWMB) for a single-device
+    /// chain. Multi-device chains repeat data per device in reverse order;
+    /// that layout belongs in board integration once the chain topology is
+    /// fixed.
+    pub fn write_pwm_half(
+        &mut self,
+        command: [u8; 2],
+        duty: &[u8],
+    ) -> Result<(), AdbmsError<SPI::Error>> {
+        let payload = encode_pwm_half(duty);
+        let payload_pec = pec15_bytes(&payload);
+        let command = command_frame(command);
+        let mut frame = [0u8; 9];
+        frame[..4].copy_from_slice(&command);
+        frame[4..7].copy_from_slice(&payload);
+        frame[7..9].copy_from_slice(&payload_pec);
+        self.spi.write(&frame).map_err(AdbmsError::Spi)
+    }
+
+    /// Reads one auxiliary register group (GPIO/temperature inputs). The
+    /// encoding matches the cell-voltage groups: three 100 microvolt values.
+    pub fn read_aux_group(
+        &mut self,
+        command: [u8; 2],
+    ) -> Result<[MilliVolts; 3], AdbmsError<SPI::Error>> {
+        self.read_cell_group(command)
+    }
+
+    /// Reads all cell voltages of a daisy chain into `out`, ordered device 0
+    /// first. `out` must hold `variant.cells_per_device() * device_count`
+    /// entries. Each device's 8-byte block per group is PEC-verified
+    /// independently; a single corrupted device fails the whole read, which
+    /// is the safe behavior for a series string.
+    pub fn read_chain_cell_voltages(
+        &mut self,
+        out: &mut [MilliVolts],
+    ) -> Result<usize, AdbmsError<SPI::Error>> {
+        let cells_per_device = self.variant.cells_per_device();
+        let total = cells_per_device * self.device_count.max(1);
+        if out.len() < total {
+            return Ok(0);
+        }
+        let block_len = 8 * self.device_count.max(1);
+        let mut buffer = [0u8; 8 * 8];
+        if block_len > buffer.len() {
+            return Ok(0);
+        }
+        let mut written = 0usize;
+        for command in self.variant.cell_groups() {
+            self.read_register(*command, &mut buffer[..block_len])?;
+            for device in 0..self.device_count.max(1) {
+                let base = device * 8;
+                let block = &buffer[base..base + 8];
+                if !verify_pec(&block[..6], [block[6], block[7]]) {
+                    return Err(AdbmsError::PecMismatch);
+                }
+                let mut voltages = [MilliVolts::ZERO; 3];
+                decode_cell_group(&block[..6], &mut voltages)
+                    .map_err(|_| AdbmsError::PecMismatch)?;
+                for voltage in voltages {
+                    if written < total {
+                        out[written] = voltage;
+                        written += 1;
+                    }
+                }
+            }
+        }
+        Ok(written)
+    }
 }
 
 impl<SPI> CellMonitorBlocking for Adbms68xx<SPI>
@@ -194,13 +337,13 @@ where
 
     fn read_measurements(&mut self, frame: &mut MeasurementFrame) -> Result<(), Self::Error> {
         frame.cells.clear();
+        let total = self.variant.cells_per_device() * self.device_count.max(1);
+        let mut voltages = [MilliVolts::ZERO; 192];
+        let read = self.read_chain_cell_voltages(&mut voltages[..total.min(192)])?;
         let mut sum = 0i32;
-        for command in [RDCVA, RDCVB, RDCVC, RDCVD] {
-            let voltages = self.read_cell_group(command)?;
-            for voltage in voltages {
-                sum += voltage.raw();
-                frame.cells.push(CellMeasurement::valid(voltage)).ok();
-            }
+        for voltage in voltages.iter().take(read) {
+            sum += voltage.raw();
+            frame.cells.push(CellMeasurement::valid(*voltage)).ok();
         }
         frame.pack_voltage = Some(MilliVolts(sum));
         frame.afe_ok = true;
@@ -282,6 +425,84 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn pwm_encoding_packs_two_nibbles_per_byte() {
+        assert_eq!(encode_pwm_half(&[0x0, 0xf, 0x5, 0xa]), [0xf0, 0xa5, 0x00]);
+        // Values above 15 are clamped to the 4-bit field.
+        assert_eq!(encode_pwm_half(&[0x1f, 0x00]), [0x0f, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn variants_expose_channel_layout() {
+        assert_eq!(DeviceVariant::TwelveChannel.cells_per_device(), 12);
+        assert_eq!(DeviceVariant::TwelveChannel.cell_groups().len(), 4);
+        assert_eq!(DeviceVariant::EighteenChannel.cells_per_device(), 18);
+        assert_eq!(DeviceVariant::EighteenChannel.cell_groups().len(), 6);
+    }
+
+    struct ChainSpi {
+        /// Cyclic fill pattern: a full valid 8-byte device block repeated.
+        block: [u8; 8],
+        corrupt_second_device: bool,
+    }
+
+    impl embedded_hal::spi::ErrorType for ChainSpi {
+        type Error = core::convert::Infallible;
+    }
+
+    impl SpiDevice for ChainSpi {
+        fn transaction(&mut self, operations: &mut [Operation<'_, u8>]) -> Result<(), Self::Error> {
+            for operation in operations {
+                if let Operation::Read(data) = operation {
+                    for (index, byte) in data.iter_mut().enumerate() {
+                        *byte = self.block[index % 8];
+                    }
+                    if self.corrupt_second_device && data.len() >= 16 {
+                        data[8] ^= 0xff;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn valid_device_block() -> [u8; 8] {
+        let mut block = [0u8; 8];
+        block[..6].copy_from_slice(&[0x90, 0x65, 0xb8, 0x6f, 0x58, 0x66]);
+        let pec = pec15_bytes(&block[..6]);
+        block[6] = pec[0];
+        block[7] = pec[1];
+        block
+    }
+
+    #[test]
+    fn chain_read_decodes_two_devices_and_verifies_each_pec() {
+        let spi = ChainSpi {
+            block: valid_device_block(),
+            corrupt_second_device: false,
+        };
+        let mut device = Adbms68xx::new(spi).with_chain(DeviceVariant::TwelveChannel, 2);
+        let mut out = [MilliVolts::ZERO; 24];
+        let read = device.read_chain_cell_voltages(&mut out).unwrap();
+        assert_eq!(read, 24);
+        assert_eq!(out[0].raw(), 2_600);
+        assert_eq!(out[12].raw(), 2_600, "second device starts at index 12");
+    }
+
+    #[test]
+    fn chain_read_fails_when_any_device_pec_mismatches() {
+        let spi = ChainSpi {
+            block: valid_device_block(),
+            corrupt_second_device: true,
+        };
+        let mut device = Adbms68xx::new(spi).with_chain(DeviceVariant::TwelveChannel, 2);
+        let mut out = [MilliVolts::ZERO; 24];
+        assert!(matches!(
+            device.read_chain_cell_voltages(&mut out),
+            Err(AdbmsError::PecMismatch)
+        ));
     }
 
     #[test]
