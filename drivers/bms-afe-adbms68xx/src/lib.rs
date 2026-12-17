@@ -287,7 +287,7 @@ pub fn encode_config_a_6830(reference_on: bool, gpo: u16) -> [u8; 6] {
     [
         ((reference_on as u8) << 7) | 0x07, // refon | cth[2:0]; cth selects the CADC corner, midrange default
         0x00,                               // flag_d: no flag outputs asserted
-        0x00,                               // soakon/owrng/owa: no soak, open-wire on all channels off
+        0x00, // soakon/owrng/owa: no soak, open-wire on all channels off
         (gpo & 0xff) as u8,
         ((gpo >> 8) & 0x03) as u8,
         0x00, // snap/mute_st/comm_bk/fc

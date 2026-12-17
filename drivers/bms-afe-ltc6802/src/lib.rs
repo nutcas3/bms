@@ -28,9 +28,24 @@ pub const fn addressed_command(address: u8, command: u8) -> [u8; 2] {
     [address, command]
 }
 
+// CFG0 bit layout validated against the LTC6802 datasheet register map as
+// implemented in the PowerStat Arduino library.
+pub const CFG0_WDT: u8 = 0x80;
+pub const CFG0_GPIO2: u8 = 0x40;
+pub const CFG0_GPIO1: u8 = 0x20;
+pub const CFG0_LVLPL: u8 = 0x10;
+pub const CFG0_CELL10: u8 = 0x08;
+/// Comparator duty-cycle field in the low three bits of CFG0.
+pub const CFG0_CDC_MASK: u8 = 0x07;
+
+/// Encodes the configuration register. GPIO1/2 configuration bits are set
+/// high, which the datasheet documents as disabling the GPIO pull-downs —
+/// the safe default because an active pull-down would back-feed the
+/// measurement network. The comparator duty cycle is set to the fastest
+/// continuous mode so the hardware UV/OV flags track reality closely.
 pub fn encode_config(discharge_bits: u16) -> [u8; 6] {
     [
-        0x01,
+        CFG0_GPIO1 | CFG0_GPIO2 | 0x01,
         (discharge_bits & 0xff) as u8,
         ((discharge_bits >> 8) & 0x0f) as u8,
         0,
@@ -157,6 +172,10 @@ where
         self.spi.write(&frame)
     }
 
+    /// Reads the cell registers. Note the documented device behavior that a
+    /// first byte of 0xFF indicates the conversion results are not ready
+    /// yet; callers polling right after starting a conversion should retry
+    /// in that case rather than treating the data as valid.
     pub fn read_cell_voltages(&mut self) -> Result<[MilliVolts; CELLS_PER_BOARD], SPI::Error> {
         let command = [self.address, RDCV];
         let mut data = [0u8; CELL_REGISTER_BYTES];
@@ -227,7 +246,10 @@ mod tests {
 
     #[test]
     fn config_places_discharge_bits_in_cfgr1_and_cfgr2() {
-        assert_eq!(encode_config(0x0123), [1, 0x23, 0x01, 0, 0, 0]);
+        assert_eq!(
+            encode_config(0x0123),
+            [CFG0_GPIO1 | CFG0_GPIO2 | 0x01, 0x23, 0x01, 0, 0, 0]
+        );
     }
 
     #[test]

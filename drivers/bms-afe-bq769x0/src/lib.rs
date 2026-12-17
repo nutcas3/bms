@@ -60,13 +60,13 @@ pub fn decode_status(byte: u8) -> ProtectionStatus {
     }
 }
 
-/// Decodes the BAT_HI/BAT_LO pack voltage register pair. The pack voltage
-/// uses a different scaling than the cell channels: 4 bits of gain-scaled
-/// ADC data per the family data format, simplified here to the nominal
-/// 6.27 mV-per-count approximation pending calibration support.
+/// Decodes the BAT_HI/BAT_LO pack voltage register pair. Validated against
+/// the TI datasheet 16-bit pack-voltage format: the full unsigned 16-bit
+/// count scales with a nominal 1.532 mV LSB (four times the cell-channel
+/// gain because the BAT input is divided by four).
 pub fn decode_pack_voltage(hi: u8, lo: u8) -> MilliVolts {
-    let raw = (((hi as u16) & 0x0f) << 8) | lo as u16;
-    MilliVolts(raw as i32 * 627 / 100)
+    let raw = ((hi as u16) << 8) | lo as u16;
+    MilliVolts((raw as u32 * 1532 / 1000) as i32)
 }
 
 /// Decodes the TS_HI/TS_LO thermistor register pair. The raw value is an
@@ -119,10 +119,42 @@ impl DeviceVariant {
     }
 }
 
+/// Decodes one cell-channel ADC pair without calibration. The cell channels
+/// use the calibrated gain (nominally 365 uV/LSB + the ADCGAIN trim), NOT the
+/// 382 uV/LSB of the temperature channels; prefer
+/// [`decode_cell_adc_calibrated`] with values read from the device. This
+/// helper remains for uncalibrated estimates and for the TS channels, whose
+/// LSB is 382 uV.
 pub fn decode_cell_adc(hi: u8, lo: u8) -> MilliVolts {
     let raw = (((hi as u16) & 0x3f) << 8) | lo as u16;
-    // The nominal BQ769x0 ADC LSB is 382 microvolts.
     MilliVolts((raw as u32 * 382 / 1000) as i32)
+}
+
+/// Extracts the 14-bit raw ADC count from a HI/LO register pair.
+pub fn raw_adc_count(hi: u8, lo: u8) -> u16 {
+    (((hi as u16) & 0x3f) << 8) | lo as u16
+}
+
+/// Combines the ADCGAIN1/ADCGAIN2 register bits into the 5-bit gain trim and
+/// computes the cell-channel gain in microvolts per LSB. Validated against
+/// the datasheet ADC gain/offset section: ADCGAIN<4:3> are bits 3-2 of
+/// ADCGAIN1, ADCGAIN<2:0> are bits 7-5 of ADCGAIN2, and the gain is
+/// 365 uV/LSB plus one microvolt per trim count.
+pub fn decode_adc_gain_uv_per_lsb(gain1: u8, gain2: u8) -> u32 {
+    let trim = (((gain1 & 0b0000_1100) << 1) | ((gain2 & 0b1110_0000) >> 5)) as u32;
+    365 + trim
+}
+
+/// Converts a raw 14-bit cell count using the calibrated gain and the signed
+/// ADCOFFSET millivolt value: V = raw * gain + offset.
+pub fn decode_cell_adc_calibrated(
+    hi: u8,
+    lo: u8,
+    gain_uv_per_lsb: u32,
+    offset_mv: i16,
+) -> MilliVolts {
+    let raw = raw_adc_count(hi, lo) as i32;
+    MilliVolts(raw * gain_uv_per_lsb as i32 / 1000 + offset_mv as i32)
 }
 
 pub fn encode_balancing_registers(mask: u16) -> [u8; 3] {
@@ -262,6 +294,39 @@ where
         let ctrl2 = self.read_sys_ctrl2()? | CTRL2_CC_EN;
         self.write_sys_ctrl2(ctrl2)
     }
+
+    /// Reads the ADC calibration registers and returns
+    /// `(gain_uv_per_lsb, offset_mv)`. Calibration is factory-programmed per
+    /// device; reading it every measurement cycle is cheap insurance against
+    /// using the wrong device and matches the reference implementations.
+    pub fn read_adc_calibration(&mut self) -> Result<(u32, i16), I2C::Error> {
+        let mut byte = [0u8; 1];
+        self.i2c.write_read(self.address, &[ADCGAIN1], &mut byte)?;
+        let gain1 = byte[0];
+        self.i2c.write_read(self.address, &[ADCGAIN2], &mut byte)?;
+        let gain2 = byte[0];
+        self.i2c.write_read(self.address, &[ADCOFFSET], &mut byte)?;
+        let offset = byte[0] as i8 as i16;
+        Ok((decode_adc_gain_uv_per_lsb(gain1, gain2), offset))
+    }
+
+    /// Reads one cell channel using the device calibration.
+    pub fn read_cell_calibrated(
+        &mut self,
+        zero_based_cell: usize,
+        gain_uv_per_lsb: u32,
+        offset_mv: i16,
+    ) -> Result<MilliVolts, I2C::Error> {
+        let register = VC1_HI + (zero_based_cell as u8) * 2;
+        let mut data = [0u8; 2];
+        self.i2c.write_read(self.address, &[register], &mut data)?;
+        Ok(decode_cell_adc_calibrated(
+            data[0],
+            data[1],
+            gain_uv_per_lsb,
+            offset_mv,
+        ))
+    }
 }
 
 impl<I2C> CellMonitorBlocking for Bq769x0<I2C>
@@ -272,9 +337,10 @@ where
 
     fn read_measurements(&mut self, frame: &mut MeasurementFrame) -> Result<(), Self::Error> {
         frame.cells.clear();
+        let (gain, offset) = self.read_adc_calibration()?;
         let mut sum = 0i32;
         for index in 0..self.cell_count.min(MAX_DEVICE_CELLS) {
-            let voltage = self.read_cell(index)?;
+            let voltage = self.read_cell_calibrated(index, gain, offset)?;
             sum += voltage.raw();
             frame.cells.push(CellMeasurement::valid(voltage)).ok();
         }
@@ -336,11 +402,30 @@ mod tests {
 
     #[test]
     fn decodes_pack_voltage_with_nominal_scaling() {
-        // Raw 1000 * 6.27 mV = 6270 mV.
+        // Raw 1000 * 1.532 mV = 1532 mV, full 16-bit count.
         assert_eq!(
             decode_pack_voltage((1_000 >> 8) as u8, (1_000 & 0xff) as u8).raw(),
-            6_270
+            1_532
         );
+    }
+
+    #[test]
+    fn adc_gain_combines_bits_across_registers() {
+        // Zero trim bits -> nominal 365 uV/LSB.
+        assert_eq!(decode_adc_gain_uv_per_lsb(0, 0), 365);
+        // All five trim bits set -> 365 + 31.
+        assert_eq!(decode_adc_gain_uv_per_lsb(0b0000_1100, 0b1110_0000), 396);
+        // Trim value 1 is the lowest ADCGAIN2 bit (register bit 5).
+        assert_eq!(decode_adc_gain_uv_per_lsb(0, 0b0010_0000), 366);
+        // Trim value 16 is the highest ADCGAIN1 bit (register bit 3).
+        assert_eq!(decode_adc_gain_uv_per_lsb(0b0000_1000, 0), 381);
+    }
+
+    #[test]
+    fn calibrated_cell_decode_applies_gain_and_offset() {
+        // Raw 10_000 at nominal 365 uV/LSB with +5 mV offset.
+        let mv = decode_cell_adc_calibrated((10_000 >> 8) as u8, (10_000 & 0xff) as u8, 365, 5);
+        assert_eq!(mv.raw(), 3_655);
     }
 
     #[test]
