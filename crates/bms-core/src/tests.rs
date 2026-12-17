@@ -252,3 +252,103 @@ fn invalid_measurements_disable_balancing() {
     let mask = plan_balancing(&config, &f, crate::FaultSet::NONE, PackState::Charging);
     assert_eq!(mask.enabled_count(), 0);
 }
+#[test]
+fn soft_disconnect_delays_contactor_open_under_load() {
+    let config = profiles::synthetic_test();
+    let mut engine = BmsEngine::new(config.clone()).unwrap();
+    let values = [3_300, 3_300, 3_300, 3_300];
+    let mut f = frame(config.series_count, &values, 0);
+    f.current = Some(MilliAmps(20_000));
+    engine.step(&f, BmsCommand::None, Milliseconds(0));
+    engine.step(&f, BmsCommand::None, Milliseconds(1));
+    engine.step(&f, BmsCommand::RequestEnable, Milliseconds(2));
+    engine.step(&f, BmsCommand::None, Milliseconds(3));
+    f.link_voltage = Some(MilliVolts(12_000));
+    let active = engine.step(&f, BmsCommand::None, Milliseconds(4));
+    assert_eq!(active.state, PackState::ActiveDischarge);
+    assert!(active.contactor_command.main_positive_closed);
+
+    // Trip a cell overvoltage while significant current is flowing. The
+    // contactors must stay closed during the soft-disconnect window while the
+    // power limits are already zeroed.
+    let ov = [4_300, 3_300, 3_300, 3_300];
+    let mut f5 = frame(config.series_count, &ov, 5);
+    f5.current = Some(MilliAmps(20_000));
+    f5.link_voltage = Some(MilliVolts(12_000));
+    engine.step(&f5, BmsCommand::None, Milliseconds(5));
+    let mut f15 = frame(config.series_count, &ov, 15);
+    f15.current = Some(MilliAmps(20_000));
+    f15.link_voltage = Some(MilliVolts(12_000));
+    let tripped = engine.step(&f15, BmsCommand::None, Milliseconds(15));
+    assert_eq!(tripped.state, PackState::FaultLatched);
+    assert_eq!(tripped.power_limits, PowerLimits::ZERO);
+    assert!(
+        tripped.contactor_command.main_positive_closed,
+        "contactors should remain closed during the soft-disconnect window"
+    );
+
+    // Once the current has decayed below the safe-open threshold the
+    // contactors open immediately, well before the delay expires.
+    let mut f20 = frame(config.series_count, &ov, 20);
+    f20.current = Some(MilliAmps(500));
+    f20.link_voltage = Some(MilliVolts(12_000));
+    let drained = engine.step(&f20, BmsCommand::None, Milliseconds(20));
+    assert_eq!(drained.contactor_command, bms_hal::ContactorCommand::OPEN);
+}
+
+#[test]
+fn soft_disconnect_window_expires_and_opens_contactors() {
+    let config = profiles::synthetic_test();
+    let mut engine = BmsEngine::new(config.clone()).unwrap();
+    let values = [3_300, 3_300, 3_300, 3_300];
+    let mut f = frame(config.series_count, &values, 0);
+    f.current = Some(MilliAmps(20_000));
+    engine.step(&f, BmsCommand::None, Milliseconds(0));
+    engine.step(&f, BmsCommand::None, Milliseconds(1));
+    engine.step(&f, BmsCommand::RequestEnable, Milliseconds(2));
+    engine.step(&f, BmsCommand::None, Milliseconds(3));
+    f.link_voltage = Some(MilliVolts(12_000));
+    engine.step(&f, BmsCommand::None, Milliseconds(4));
+
+    let ov = [4_300, 3_300, 3_300, 3_300];
+    let mut f5 = frame(config.series_count, &ov, 5);
+    f5.current = Some(MilliAmps(20_000));
+    f5.link_voltage = Some(MilliVolts(12_000));
+    engine.step(&f5, BmsCommand::None, Milliseconds(5));
+    let mut f15 = frame(config.series_count, &ov, 15);
+    f15.current = Some(MilliAmps(20_000));
+    f15.link_voltage = Some(MilliVolts(12_000));
+    engine.step(&f15, BmsCommand::None, Milliseconds(15));
+
+    // Current never decays: after contactor_open_delay_ms the contactors must
+    // open anyway rather than wait forever.
+    let expiry = 15 + config.protection.contactor_open_delay_ms as u64 + 1;
+    let mut late = frame(config.series_count, &ov, expiry);
+    late.current = Some(MilliAmps(20_000));
+    late.link_voltage = Some(MilliVolts(12_000));
+    let opened = engine.step(&late, BmsCommand::None, Milliseconds(expiry));
+    assert_eq!(opened.contactor_command, bms_hal::ContactorCommand::OPEN);
+}
+
+#[test]
+fn measurement_invalid_opens_immediately_even_under_load() {
+    let config = profiles::synthetic_test();
+    let mut engine = BmsEngine::new(config.clone()).unwrap();
+    let values = [3_300, 3_300, 3_300, 3_300];
+    let mut f = frame(config.series_count, &values, 0);
+    f.current = Some(MilliAmps(20_000));
+    engine.step(&f, BmsCommand::None, Milliseconds(0));
+    engine.step(&f, BmsCommand::None, Milliseconds(1));
+    engine.step(&f, BmsCommand::RequestEnable, Milliseconds(2));
+    engine.step(&f, BmsCommand::None, Milliseconds(3));
+    f.link_voltage = Some(MilliVolts(12_000));
+    engine.step(&f, BmsCommand::None, Milliseconds(4));
+
+    let mut bad = frame(config.series_count, &values, 5);
+    bad.current = Some(MilliAmps(20_000));
+    bad.link_voltage = Some(MilliVolts(12_000));
+    bad.afe_ok = false;
+    let out = engine.step(&bad, BmsCommand::None, Milliseconds(5));
+    assert_eq!(out.state, PackState::FaultLatched);
+    assert_eq!(out.contactor_command, bms_hal::ContactorCommand::OPEN);
+}

@@ -30,6 +30,8 @@ fn base(
             max_cell_delta: MilliVolts(300),
             fault_trip_ms: 100,
             fault_recover_ms: 1_000,
+            contactor_open_delay_ms: 200,
+            safe_open_current: MilliAmps(2_000),
         },
         balancing: BalancingConfig {
             enabled: true,

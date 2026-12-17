@@ -21,6 +21,12 @@ pub struct ProtectionConfig {
     pub max_cell_delta: MilliVolts,
     pub fault_trip_ms: u32,
     pub fault_recover_ms: u32,
+    /// Time allowed for the load/charger to react to zeroed current limits
+    /// before the contactors are opened under load.
+    pub contactor_open_delay_ms: u32,
+    /// Current magnitude below which contactors may be opened immediately
+    /// without waiting for the soft-disconnect delay.
+    pub safe_open_current: MilliAmps,
 }
 
 #[derive(Clone, Debug)]

@@ -33,6 +33,7 @@ pub struct BmsEngine {
     estimator: SocEstimator,
     contactor_command: ContactorCommand,
     last_charge_command: bool,
+    pending_open_since: Option<Milliseconds>,
 }
 
 impl BmsEngine {
@@ -46,6 +47,7 @@ impl BmsEngine {
             estimator: SocEstimator::new(PercentMilli::clamped(50_000)),
             contactor_command: ContactorCommand::OPEN,
             last_charge_command: false,
+            pending_open_since: None,
         })
     }
 
@@ -71,15 +73,52 @@ impl BmsEngine {
         self.estimator.update(&self.config, frame, now);
 
         self.transition_state(command, frame);
-        let mut enable_contactors = matches!(
-            self.state,
-            PackState::Precharge | PackState::ActiveDischarge | PackState::Charging
-        );
 
-        if enable_contactors && self.faults.prevents_closure() {
+        let blocking = self.faults.prevents_closure();
+        if blocking
+            && matches!(
+                self.state,
+                PackState::Precharge | PackState::ActiveDischarge | PackState::Charging
+            )
+        {
             self.state = PackState::FaultLatched;
-            enable_contactors = false;
         }
+
+        // Staged fault opening: the current limits are zeroed first so the
+        // load or charger can ramp down, then the contactors open. Severe
+        // faults, low current, or an expired soft-disconnect window cause an
+        // immediate open.
+        let mut force_open = blocking;
+        if blocking {
+            let contactors_closed = self.contactor_command.main_positive_closed
+                || self.contactor_command.precharge_closed
+                || self.contactor_command.negative_closed;
+            let immediate = self.requires_immediate_open(frame);
+            let current_small = frame
+                .current
+                .map(|current| current.raw().abs())
+                .unwrap_or(0)
+                <= self.config.protection.safe_open_current.raw();
+            if contactors_closed && !immediate && !current_small {
+                let since = *self.pending_open_since.get_or_insert(now);
+                let elapsed = now.raw().saturating_sub(since.raw());
+                if elapsed >= self.config.protection.contactor_open_delay_ms as u64 {
+                    self.pending_open_since = None;
+                } else {
+                    force_open = false;
+                }
+            } else {
+                self.pending_open_since = None;
+            }
+        } else {
+            self.pending_open_since = None;
+        }
+
+        let enable_contactors = !force_open
+            && (matches!(
+                self.state,
+                PackState::Precharge | PackState::ActiveDischarge | PackState::Charging
+            ) || (self.state == PackState::FaultLatched && blocking));
 
         let sequence = self
             .sequencer
@@ -95,7 +134,7 @@ impl BmsEngine {
             self.state = PackState::FaultLatched;
         }
 
-        if self.state == PackState::Precharge && sequence.complete {
+        if self.state == PackState::Precharge && sequence.complete && !blocking {
             self.state = if self.last_charge_command
                 || frame.current.is_some_and(|current| current.raw() < 0)
             {
@@ -103,14 +142,6 @@ impl BmsEngine {
             } else {
                 PackState::ActiveDischarge
             };
-        }
-
-        if matches!(self.state, PackState::ActiveDischarge | PackState::Charging)
-            && self.faults.prevents_closure()
-        {
-            self.state = PackState::FaultLatched;
-            self.sequencer.reset();
-            self.contactor_command = ContactorCommand::OPEN;
         }
 
         let soc = self.estimator.soc();
@@ -149,6 +180,29 @@ impl BmsEngine {
             charger_command,
             persistence_dirty: false,
         }
+    }
+
+    fn requires_immediate_open(&self, frame: &MeasurementFrame) -> bool {
+        let severe = self.faults.active.0 | self.faults.latched.0;
+        let hard_bits = FaultKind::WeldedContactor.bit()
+            | FaultKind::PrechargeTimeout.bit()
+            | FaultKind::HvilOpen.bit()
+            | FaultKind::IsolationFault.bit()
+            | FaultKind::AfeCommunication.bit()
+            | FaultKind::MeasurementInvalid.bit();
+        if severe & hard_bits != 0 {
+            return true;
+        }
+        // Extreme overcurrent is treated as a short circuit and bypasses the
+        // soft-disconnect window.
+        if let Some(current) = frame.current {
+            let discharge_sc = self.config.protection.max_discharge_current.raw() * 2;
+            let charge_sc = self.config.protection.max_charge_current.raw() * 2;
+            if current.raw() >= discharge_sc || current.raw() <= -charge_sc {
+                return true;
+            }
+        }
+        false
     }
 
     fn transition_state(&mut self, command: BmsCommand, frame: &MeasurementFrame) {
