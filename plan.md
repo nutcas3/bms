@@ -530,10 +530,10 @@ Before writing the next large batch of code, read in this order:
 | 6 | ~~Item 5b measured-capacity SoH~~ | small | no | done |
 | 7 | ~~Item 11a host diagnostic CLI~~ | small | no | done |
 | 8 | ~~Item 10b charger profile~~ (DBC validation remains, needs Elcon docs) | medium | no | mostly done |
-| 9 | Item 14 BQ769x0 calibration/CRC/protections | medium | datasheet | pending |
+| 9 | **Item 14 BQ769x0 calibration/CRC/protections** | medium | datasheet | **next** |
 | 10 | Item 13 ADBMS68xx chain-order/aux/PWM integration | medium | datasheet | pending |
 | 11 | Item 12 LTC6802 chain/open-wire/readback | medium | datasheet | pending |
-| 12 | **Item 16 watchdog + NVM flash + CAN services** | medium | compilable without hw | **next** |
+| 12 | Item 16 watchdog + NVM flash + CAN services | medium | compilable without hw | mostly done (contactor PWM + sleep remain) |
 | 13 | Item 15 board.rs separation + acquisition wiring | large | pinout confirmation | pending |
 | 14 | Item 17 CI script, memory validation, defmt, probe-rs docs | small | no | pending |
 | 15 | Item 18 final safety review | medium | no | last |
