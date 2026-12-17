@@ -1,0 +1,413 @@
+use bms_core::profiles;
+use bms_core::{BmsCommand, BmsEngine, PackConfig, PackState};
+use bms_hal::Milliseconds;
+
+use crate::afe::SimulatedAfe;
+use crate::pack::VirtualPack;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Scenario {
+    NormalDischarge,
+    ChargeBalancing,
+    PrechargeTimeout,
+    WeldedContactor,
+    AfeCommunicationLoss,
+    CellOverVoltage,
+    CellUnderVoltage,
+    Overtemperature,
+    DischargeOverCurrent,
+    InvalidMeasurements,
+    OpenWire,
+    HvilOpen,
+    IsolationFault,
+    FaultRecovery,
+    Undertemperature,
+    ChargeOverCurrent,
+    PrechargeBackout,
+}
+
+#[derive(Clone, Debug)]
+pub struct SimulationRow {
+    pub time_ms: u64,
+    pub state: PackState,
+    pub soc_percent: f32,
+    pub pack_voltage: f32,
+    pub link_voltage: f32,
+    pub current_a: f32,
+    pub min_cell_mv: i32,
+    pub max_cell_mv: i32,
+    pub faults: u32,
+    pub contactors: (bool, bool, bool),
+    pub balancing_count: u8,
+    pub ccl_a: f32,
+    pub dcl_a: f32,
+}
+
+pub fn profile_by_name(name: &str) -> Option<PackConfig> {
+    match name {
+        "lfp16" | "lfp" => Some(profiles::lfp_16s_48v()),
+        "liion32" | "liion" => Some(profiles::liion_32s_ev()),
+        "formula" | "formula-hv" | "hv" => Some(profiles::formula_hv_7x16_nmc()),
+        "synthetic" | "test" => Some(profiles::synthetic_test()),
+        _ => None,
+    }
+}
+
+pub fn scenario_by_name(name: &str) -> Option<Scenario> {
+    match name {
+        "discharge" | "normal" => Some(Scenario::NormalDischarge),
+        "charge" | "balancing" => Some(Scenario::ChargeBalancing),
+        "precharge-timeout" => Some(Scenario::PrechargeTimeout),
+        "welded" | "welded-contactor" => Some(Scenario::WeldedContactor),
+        "comms-loss" | "afe-loss" => Some(Scenario::AfeCommunicationLoss),
+        "cell-ov" | "overvoltage" => Some(Scenario::CellOverVoltage),
+        "cell-uv" | "undervoltage" => Some(Scenario::CellUnderVoltage),
+        "overtemp" | "overtemperature" => Some(Scenario::Overtemperature),
+        "overcurrent" | "discharge-overcurrent" => Some(Scenario::DischargeOverCurrent),
+        "invalid" | "invalid-measurements" => Some(Scenario::InvalidMeasurements),
+        "open-wire" => Some(Scenario::OpenWire),
+        "hvil" | "hvil-open" => Some(Scenario::HvilOpen),
+        "isolation" | "isolation-fault" => Some(Scenario::IsolationFault),
+        "recovery" | "fault-recovery" => Some(Scenario::FaultRecovery),
+        "undertemp" | "undertemperature" => Some(Scenario::Undertemperature),
+        "charge-overcurrent" => Some(Scenario::ChargeOverCurrent),
+        "precharge-backout" => Some(Scenario::PrechargeBackout),
+        _ => None,
+    }
+}
+
+pub fn run_scenario(
+    config: PackConfig,
+    scenario: Scenario,
+    steps: usize,
+    dt_ms: u64,
+) -> Vec<SimulationRow> {
+    run_scenario_with_diagnostics(config, scenario, steps, dt_ms).0
+}
+
+/// Runs a scenario and additionally returns a clone of the engine's
+/// diagnostic log so host tooling can inspect freeze frames after the run.
+pub fn run_scenario_with_diagnostics(
+    config: PackConfig,
+    scenario: Scenario,
+    steps: usize,
+    dt_ms: u64,
+) -> (Vec<SimulationRow>, bms_core::diagnostics::DiagnosticLog) {
+    let mut pack = VirtualPack::from_config(config.clone());
+    pack.precharge_disabled = scenario == Scenario::PrechargeTimeout;
+    if scenario == Scenario::WeldedContactor {
+        pack.link_voltage = pack.pack_voltage(0);
+        pack.welded_contactor = true;
+    }
+    let mut afe = SimulatedAfe::new(pack);
+    let mut engine = BmsEngine::new(config.clone()).expect("valid profile");
+    let mut rows = Vec::new();
+    for step in 0..steps {
+        let now = step as u64 * dt_ms;
+        let current = match scenario {
+            Scenario::ChargeBalancing => -10_000,
+            Scenario::NormalDischarge | Scenario::CellUnderVoltage => 15_000,
+            Scenario::DischargeOverCurrent => {
+                if now > 100 {
+                    200_000
+                } else {
+                    15_000
+                }
+            }
+            Scenario::ChargeOverCurrent => {
+                if now > 100 {
+                    -200_000
+                } else {
+                    -10_000
+                }
+            }
+            _ => 0,
+        };
+        afe.communication_ok = !(scenario == Scenario::AfeCommunicationLoss && now > 100);
+        if scenario == Scenario::CellUnderVoltage
+            && now >= 150
+            && let Some(cell) = afe.pack.cells.first_mut()
+        {
+            cell.soc = bms_hal::PercentMilli::clamped(1_000);
+        }
+        if scenario == Scenario::CellOverVoltage
+            && now >= 150
+            && let Some(cell) = afe.pack.cells.first_mut()
+        {
+            cell.soc = bms_hal::PercentMilli::clamped(100_000);
+        }
+        if scenario == Scenario::FaultRecovery
+            && let Some(cell) = afe.pack.cells.first_mut()
+        {
+            // Overvoltage only between t=100 and t=400 so the recoverable
+            // trip must first engage and then clear after the stimulus ends.
+            cell.soc = if (100..400).contains(&now) {
+                bms_hal::PercentMilli::clamped(100_000)
+            } else {
+                bms_hal::PercentMilli::clamped(60_000)
+            };
+        }
+        if scenario == Scenario::Overtemperature && now > 100 {
+            // 850 deci-Celsius (85 C) is far above the balancing and
+            // protection thresholds of every profile.
+            afe.pack.temperature_deci_c = 850;
+        }
+        if scenario == Scenario::Undertemperature && now > 100 {
+            // -150 deci-Celsius (-15 C) is below every profile's limit.
+            afe.pack.temperature_deci_c = -150;
+        }
+        afe.invalidate_measurements = scenario == Scenario::InvalidMeasurements && now > 100;
+        afe.open_wire_cell = if scenario == Scenario::OpenWire && now > 100 {
+            Some(1)
+        } else {
+            None
+        };
+        afe.hvil_closed = !(scenario == Scenario::HvilOpen && now > 100);
+        afe.isolation_ok = !(scenario == Scenario::IsolationFault && now > 100);
+        let frame = afe.frame(current, now);
+        let bms_command = if scenario == Scenario::PrechargeBackout && now == 60 {
+            // Operator changes their mind in the middle of precharge: the
+            // sequencer must back out cleanly instead of welding itself
+            // into a half-closed configuration.
+            BmsCommand::RequestShutdown
+        } else if now == 20 {
+            if scenario == Scenario::ChargeBalancing {
+                BmsCommand::RequestCharge
+            } else {
+                BmsCommand::RequestEnable
+            }
+        } else {
+            BmsCommand::None
+        };
+        let output = engine.step(&frame, bms_command, Milliseconds(now));
+        let command = output.contactor_command;
+        let output_mask = output.balancing_mask.clone();
+
+        if step % 10 == 0 || step + 1 == steps {
+            rows.push(SimulationRow {
+                time_ms: now,
+                state: output.state,
+                soc_percent: output.telemetry.soc.as_percent(),
+                pack_voltage: output.telemetry.pack_voltage.as_volts(),
+                link_voltage: frame.link_voltage.unwrap_or_default().as_volts(),
+                current_a: output.telemetry.current.as_amps(),
+                min_cell_mv: output.telemetry.min_cell.raw(),
+                max_cell_mv: output.telemetry.max_cell.raw(),
+                faults: output.telemetry.faults.0,
+                contactors: (
+                    output.contactor_command.negative_closed,
+                    output.contactor_command.precharge_closed,
+                    output.contactor_command.main_positive_closed,
+                ),
+                balancing_count: output.telemetry.balancing_count,
+                ccl_a: output.power_limits.charge.as_amps(),
+                dcl_a: output.power_limits.discharge.as_amps(),
+            });
+        }
+
+        afe.pack.balancing_mask = output_mask.clone();
+        afe.pack.step(command, current, dt_ms);
+    }
+
+    (rows, engine.diagnostics().clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scenarios;
+
+    #[test]
+    fn normal_discharge_reaches_active_state() {
+        let rows = scenarios::run_scenario(
+            profiles::synthetic_test(),
+            Scenario::NormalDischarge,
+            100,
+            10,
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.state == PackState::ActiveDischarge)
+        );
+        assert!(rows.iter().all(|row| row.faults == 0));
+    }
+
+    #[test]
+    fn charge_scenario_enables_balancing() {
+        let rows = scenarios::run_scenario(
+            profiles::synthetic_test(),
+            Scenario::ChargeBalancing,
+            150,
+            10,
+        );
+        assert!(rows.iter().any(|row| row.state == PackState::Charging));
+        assert!(rows.iter().any(|row| row.balancing_count > 0));
+    }
+
+    #[test]
+    fn precharge_timeout_latches_fault() {
+        let rows = scenarios::run_scenario(
+            profiles::synthetic_test(),
+            Scenario::PrechargeTimeout,
+            180,
+            10,
+        );
+        let last = rows.last().unwrap();
+        assert_eq!(last.state, PackState::FaultLatched);
+        assert_ne!(last.faults & (1 << 13), 0);
+    }
+
+    #[test]
+    fn welded_contactor_latches_fault() {
+        let rows = scenarios::run_scenario(
+            profiles::synthetic_test(),
+            Scenario::WeldedContactor,
+            100,
+            10,
+        );
+        let last = rows.last().unwrap();
+        assert_eq!(last.state, PackState::FaultLatched);
+        assert_ne!(last.faults & (1 << 14), 0);
+    }
+
+    #[test]
+    fn communication_loss_opens_contactors() {
+        let rows = scenarios::run_scenario(
+            profiles::synthetic_test(),
+            Scenario::AfeCommunicationLoss,
+            180,
+            10,
+        );
+        let last = rows.last().unwrap();
+        assert_eq!(last.state, PackState::FaultLatched);
+        assert_eq!(last.contactors, (false, false, false));
+    }
+
+    #[test]
+    fn undervoltage_eventually_trips() {
+        let rows = scenarios::run_scenario(
+            profiles::synthetic_test(),
+            Scenario::CellUnderVoltage,
+            180,
+            10,
+        );
+        assert!(rows.iter().any(|row| row.state == PackState::FaultLatched));
+    }
+    #[test]
+    fn overtemperature_trips_fault() {
+        let rows = run_scenario(
+            profiles::synthetic_test(),
+            Scenario::Overtemperature,
+            150,
+            10,
+        );
+        assert!(
+            rows.iter().any(|row| row.faults != 0),
+            "overtemperature stimulus must raise a fault"
+        );
+    }
+
+    #[test]
+    fn discharge_overcurrent_trips_fault() {
+        let rows = run_scenario(
+            profiles::synthetic_test(),
+            Scenario::DischargeOverCurrent,
+            150,
+            10,
+        );
+        assert!(
+            rows.iter().any(|row| row.faults != 0),
+            "200 A through a small test pack must raise an overcurrent fault"
+        );
+    }
+
+    #[test]
+    fn invalid_measurements_trip_fault() {
+        let rows = run_scenario(
+            profiles::synthetic_test(),
+            Scenario::InvalidMeasurements,
+            150,
+            10,
+        );
+        assert!(rows.iter().any(|row| row.faults != 0));
+    }
+
+    #[test]
+    fn open_wire_trips_fault() {
+        let rows = run_scenario(profiles::synthetic_test(), Scenario::OpenWire, 150, 10);
+        assert!(rows.iter().any(|row| row.faults != 0));
+    }
+
+    #[test]
+    fn hvil_open_trips_fault() {
+        let rows = run_scenario(profiles::synthetic_test(), Scenario::HvilOpen, 150, 10);
+        assert!(rows.iter().any(|row| row.faults != 0));
+    }
+
+    #[test]
+    fn isolation_fault_trips() {
+        let rows = run_scenario(
+            profiles::synthetic_test(),
+            Scenario::IsolationFault,
+            150,
+            10,
+        );
+        assert!(rows.iter().any(|row| row.faults != 0));
+    }
+
+    #[test]
+    fn fault_recovery_clears_after_stimulus_ends() {
+        let rows = run_scenario(profiles::synthetic_test(), Scenario::FaultRecovery, 200, 10);
+        let faulted = rows.iter().any(|row| row.faults != 0);
+        assert!(faulted, "the overvoltage stimulus must raise a fault");
+        let last = rows.last().unwrap();
+        assert_eq!(
+            last.faults, 0,
+            "once the stimulus ends the recoverable fault must clear"
+        );
+    }
+    #[test]
+    fn undertemperature_raises_warning_or_fault() {
+        let rows = run_scenario(
+            profiles::synthetic_test(),
+            Scenario::Undertemperature,
+            150,
+            10,
+        );
+        assert!(rows.iter().any(|row| row.faults != 0));
+    }
+
+    #[test]
+    fn charge_overcurrent_trips_fault() {
+        let rows = run_scenario(
+            profiles::synthetic_test(),
+            Scenario::ChargeOverCurrent,
+            150,
+            10,
+        );
+        assert!(
+            rows.iter().any(|row| row.faults != 0),
+            "-200 A charge must raise a charge overcurrent fault"
+        );
+    }
+
+    #[test]
+    fn precharge_backout_leaves_contactors_open_without_latching() {
+        let rows = run_scenario(
+            profiles::synthetic_test(),
+            Scenario::PrechargeBackout,
+            150,
+            10,
+        );
+        let last = rows.last().unwrap();
+        assert_eq!(
+            last.contactors,
+            (false, false, false),
+            "backing out of precharge must leave all contactors open"
+        );
+        assert_eq!(
+            last.faults, 0,
+            "a clean operator backout must not be treated as a fault"
+        );
+    }
+}

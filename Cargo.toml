@@ -4,3 +4,24 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+bms-core = { path = "crates/bms-core" }
+bms-hal = { path = "crates/bms-hal" }
+bms-sim = { path = "crates/bms-sim" }
+
+[workspace]
+members = [
+    ".",
+    "crates/bms-hal",
+    "crates/bms-core",
+    "crates/bms-sim",
+    "drivers/bms-afe-ltc6802",
+    "drivers/bms-afe-adbms68xx",
+    "drivers/bms-afe-bq769x0",
+    "firmware/stm32g474",
+]
+resolver = "2"
+
+[profile.release]
+lto = true
+opt-level = "z"
+debug = 2

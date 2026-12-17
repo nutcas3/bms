@@ -233,4 +233,32 @@ Hardware integration still required:
 
 External open-source BMS projects are used as behavioral and architectural references, not as code to copy blindly. Some references are GPL, noncommercial, vendor-controlled, or otherwise license-restricted. Before copying implementation code or deriving close translations, review license compatibility and attribution requirements.
 
-The research matrix and complete implementation roadmap are maintained in [`todos/todo.md`](todos/todo.md).
+The research matrix and complete implementation roadmap are maintained in [`todos/todo.md`](todos/todo.md).\n\n## Verification
+
+Run the full gate (formatting, tests, clippy, embedded check/build, memory
+budget, and a sweep of all 72 profile/scenario simulator combinations):
+
+```sh
+./scripts/verify.sh
+```
+
+## Flashing and debugging the STM32G474
+
+Prerequisites:
+
+```sh
+cargo install probe-rs --features cli
+rustup target add thumbv7em-none-eabihf
+```
+
+Build and flash over SWD (ST-Link or J-Link):
+
+```sh
+cargo build -p bms-firmware-stm32g474 --target thumbv7em-none-eabihf --release
+probe-rs run --chip STM32G474RE target/thumbv7em-none-eabihf/release/bms-firmware-stm32g474
+```
+
+`probe-rs run` flashes the ELF and streams defmt RTT logs (state transitions,
+fault latches, CAN events) to the terminal. For a plain flash without log
+streaming use `probe-rs download` instead of `probe-rs run`.
+

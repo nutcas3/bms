@@ -1,0 +1,8 @@
+[package]
+name = "bms-sim"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bms-core = { path = "../bms-core" }
+bms-hal = { path = "../bms-hal" }
