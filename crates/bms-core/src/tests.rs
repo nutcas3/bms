@@ -135,7 +135,7 @@ fn power_limits_taper_near_voltage_limits() {
     let config = profiles::synthetic_test();
     let values = [2_850, 4_150, 3_300, 3_300];
     let f = frame(config.series_count, &values, 0);
-    let limits = power_limits(&config, &f, PercentMilli::clamped(50_000));
+    let limits = power_limits(&config, &f, PercentMilli::clamped(50_000), None);
     assert!(limits.discharge < config.protection.max_discharge_current);
     assert!(limits.charge < config.protection.max_charge_current);
 }
@@ -491,4 +491,62 @@ fn main_feedback_closed_while_commanded_open_latches_welded() {
         true,
     );
     assert!(manager.latched.contains(FaultKind::WeldedContactor));
+}
+
+#[test]
+fn parallel_capacity_slows_coulomb_counting_drain() {
+    let mut config = profiles::synthetic_test();
+    config.parallel_count = 2;
+    let mut estimator = SocEstimator::new(PercentMilli::clamped(50_000));
+    let values = [3_300, 3_300, 3_300, 3_300];
+    let mut f = frame(config.series_count, &values, 0);
+    f.current = Some(MilliAmps(10_000));
+    estimator.update(&config, &f, Milliseconds(0));
+    estimator.update(&config, &f, Milliseconds(1_800_000));
+    // 5 Ah drawn in half an hour: half of the 10 Ah 1P pack, a quarter of the
+    // 20 Ah 2P pack, so the 2P estimate must drain at half the 1P rate.
+    let drained = 50_000 - estimator.soc().raw();
+    let mut config_1p = config.clone();
+    config_1p.parallel_count = 1;
+    let mut est_1p = SocEstimator::new(PercentMilli::clamped(50_000));
+    est_1p.update(&config_1p, &f, Milliseconds(0));
+    est_1p.update(&config_1p, &f, Milliseconds(1_800_000));
+    let drained_1p = 50_000 - est_1p.soc().raw();
+    assert!(
+        drained * 2 <= drained_1p + 1,
+        "2P capacity must drain at half the 1P rate: {drained} vs {drained_1p}"
+    );
+}
+
+#[test]
+fn throughput_and_cycle_count_accumulate() {
+    let config = profiles::synthetic_test();
+    let mut estimator = SocEstimator::new(PercentMilli::clamped(50_000));
+    let values = [3_300, 3_300, 3_300, 3_300];
+    let mut f = frame(config.series_count, &values, 0);
+    f.current = Some(MilliAmps(10_000));
+    estimator.update(&config, &f, Milliseconds(0));
+    estimator.update(&config, &f, Milliseconds(3_600_000));
+    let stats = estimator.statistics(&config);
+    // 10 A for one hour is 10_000 mAh, exactly one full cycle of the 10 Ah pack.
+    assert_eq!(stats.discharge_throughput_mah, 10_000);
+    assert_eq!(stats.cycle_count_milli, 1_000);
+    assert_eq!(stats.charge_throughput_mah, 0);
+}
+
+#[test]
+fn estimated_resistance_limits_discharge_current_by_voltage_sag() {
+    let config = profiles::synthetic_test();
+    // Weakest cell at 3000 mV, UV limit 2800 mV: 200 mV of sag headroom.
+    // With 20 mOhm per cell the physical limit is 10 A.
+    let values = [3_000, 3_300, 3_300, 3_300];
+    let f = frame(config.series_count, &values, 0);
+    let limits = power_limits(
+        &config,
+        &f,
+        PercentMilli::clamped(50_000),
+        Some(bms_hal::MilliOhms(20)),
+    );
+    assert!(limits.discharge.raw() <= 10_000);
+    assert!(limits.discharge.raw() > 9_000);
 }

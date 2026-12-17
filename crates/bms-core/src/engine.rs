@@ -165,7 +165,12 @@ impl BmsEngine {
         }
 
         let soc = self.estimator.soc();
-        let mut limits = power_limits(&self.config, frame, soc);
+        let mut limits = power_limits(
+            &self.config,
+            frame,
+            soc,
+            self.estimator.state_of_health().internal_resistance,
+        );
         if self.state == PackState::FaultLatched || self.faults.prevents_closure() {
             limits = PowerLimits::ZERO;
         }

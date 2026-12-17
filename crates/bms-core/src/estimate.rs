@@ -31,6 +31,14 @@ impl Default for StateOfHealth {
     }
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct BatteryStatistics {
+    pub charge_throughput_mah: u64,
+    pub discharge_throughput_mah: u64,
+    /// Discharge-throughput-derived full equivalent cycles in milli-cycles.
+    pub cycle_count_milli: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct SocEstimator {
     soc: PercentMilli,
@@ -40,6 +48,8 @@ pub struct SocEstimator {
     internal_resistance: Option<MilliOhms>,
     last_current: Option<MilliAmps>,
     last_average_voltage: Option<MilliVolts>,
+    charge_throughput_mas: u64,
+    discharge_throughput_mas: u64,
 }
 
 impl SocEstimator {
@@ -52,6 +62,8 @@ impl SocEstimator {
             internal_resistance: None,
             last_current: None,
             last_average_voltage: None,
+            charge_throughput_mas: 0,
+            discharge_throughput_mas: 0,
         }
     }
 
@@ -71,6 +83,22 @@ impl SocEstimator {
         }
     }
 
+    pub fn statistics(&self, config: &PackConfig) -> BatteryStatistics {
+        let charge_mah = self.charge_throughput_mas / 3_600_000;
+        let discharge_mah = self.discharge_throughput_mas / 3_600_000;
+        let capacity = config.estimator.capacity_mah as u64 * config.parallel_count.max(1) as u64;
+        let cycles = if capacity > 0 {
+            (discharge_mah * 1_000 / capacity).min(u32::MAX as u64) as u32
+        } else {
+            0
+        };
+        BatteryStatistics {
+            charge_throughput_mah: charge_mah,
+            discharge_throughput_mah: discharge_mah,
+            cycle_count_milli: cycles,
+        }
+    }
+
     pub fn update(&mut self, config: &PackConfig, frame: &MeasurementFrame, now: Milliseconds) {
         let dt = self
             .last_update
@@ -83,8 +111,17 @@ impl SocEstimator {
             self.integrated_mas = self
                 .integrated_mas
                 .saturating_add(current.raw() as i64 * dt as i64);
-            let units_per_percent_milli =
-                config.estimator.capacity_mah as i64 * 3_600_000i64 / 100_000i64;
+            let throughput = (current.raw().abs() as u64).saturating_mul(dt);
+            if current.raw() < 0 {
+                self.charge_throughput_mas = self.charge_throughput_mas.saturating_add(throughput);
+            } else if current.raw() > 0 {
+                self.discharge_throughput_mas =
+                    self.discharge_throughput_mas.saturating_add(throughput);
+            }
+            let units_per_percent_milli = config.estimator.capacity_mah as i64
+                * config.parallel_count.max(1) as i64
+                * 3_600_000i64
+                / 100_000i64;
             if units_per_percent_milli > 0 {
                 let delta = self.integrated_mas / units_per_percent_milli;
                 if delta != 0 {
@@ -197,11 +234,33 @@ pub fn power_limits(
     config: &PackConfig,
     frame: &MeasurementFrame,
     soc: PercentMilli,
+    internal_resistance: Option<MilliOhms>,
 ) -> PowerLimits {
     let mut charge = config.protection.max_charge_current.raw() as i64;
     let mut discharge = config.protection.max_discharge_current.raw() as i64;
 
     if let Some(stats) = collect(frame) {
+        // Resistance-aware sag limits: at discharge current I the weakest
+        // cell sags by I*R0, and at charge current I the strongest cell rises
+        // by I*R0. 1 mV per mOhm is exactly 1 A.
+        if let Some(r0) = internal_resistance
+            && r0.raw() > 0
+        {
+            let discharge_headroom = stats.min_cell.raw() - config.protection.cell_uv.raw();
+            if discharge_headroom <= 0 {
+                discharge = 0;
+            } else {
+                let sag_limited_ma = discharge_headroom as i64 * 1_000 / r0.raw() as i64;
+                discharge = discharge.min(sag_limited_ma);
+            }
+            let charge_headroom = config.protection.cell_ov.raw() - stats.max_cell.raw();
+            if charge_headroom <= 0 {
+                charge = 0;
+            } else {
+                let rise_limited_ma = charge_headroom as i64 * 1_000 / r0.raw() as i64;
+                charge = charge.min(rise_limited_ma);
+            }
+        }
         let charge_headroom = config.protection.cell_ov.raw() - stats.max_cell.raw();
         if charge_headroom < 200 {
             charge = charge * charge_headroom.max(0) as i64 / 200;
