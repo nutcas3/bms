@@ -82,6 +82,17 @@ pub fn run_scenario(
     steps: usize,
     dt_ms: u64,
 ) -> Vec<SimulationRow> {
+    run_scenario_with_diagnostics(config, scenario, steps, dt_ms).0
+}
+
+/// Runs a scenario and additionally returns a clone of the engine's
+/// diagnostic log so host tooling can inspect freeze frames after the run.
+pub fn run_scenario_with_diagnostics(
+    config: PackConfig,
+    scenario: Scenario,
+    steps: usize,
+    dt_ms: u64,
+) -> (Vec<SimulationRow>, bms_core::diagnostics::DiagnosticLog) {
     let mut pack = VirtualPack::from_config(config.clone());
     pack.precharge_disabled = scenario == Scenario::PrechargeTimeout;
     if scenario == Scenario::WeldedContactor {
@@ -198,7 +209,7 @@ pub fn run_scenario(
         afe.pack.step(command, current, dt_ms);
     }
 
-    rows
+    (rows, engine.diagnostics().clone())
 }
 
 #[cfg(test)]

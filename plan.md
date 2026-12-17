@@ -527,9 +527,9 @@ Before writing the next large batch of code, read in this order:
 | 3 | Fault matrix + contactors | done | no | done |
 | 4 | NVM architecture | done | no | done |
 | 5 | Telemetry/charger model | done | no | done (10b remaining) |
-| 6 | **Item 5b measured-capacity SoH** | small | no | **next** |
-| 7 | Item 11a host diagnostic CLI | small | no | pending |
-| 8 | Item 10b charger profile + DBC | medium | no | pending |
+| 6 | ~~Item 5b measured-capacity SoH~~ | small | no | done |
+| 7 | ~~Item 11a host diagnostic CLI~~ | small | no | done |
+| 8 | **Item 10b charger profile + DBC** | medium | no | **next** |
 | 9 | Item 14 BQ769x0 calibration/CRC/protections | medium | datasheet | pending |
 | 10 | Item 13 ADBMS68xx chain-order/aux/PWM integration | medium | datasheet | pending |
 | 11 | Item 12 LTC6802 chain/open-wire/readback | medium | datasheet | pending |

@@ -37,6 +37,38 @@ pub const fn dtc_code(kind: FaultKind) -> u16 {
     }
 }
 
+/// One-line human description of each fault kind for diagnostic output.
+pub const fn describe(kind: FaultKind) -> &'static str {
+    match kind {
+        FaultKind::CellOverVoltage => {
+            "cell overvoltage: a cell exceeded the configured OV threshold"
+        }
+        FaultKind::CellUnderVoltage => {
+            "cell undervoltage: a cell fell below the configured UV threshold"
+        }
+        FaultKind::PackOverVoltage => "pack overvoltage: total pack voltage above limit",
+        FaultKind::PackUnderVoltage => "pack undervoltage: total pack voltage below limit",
+        FaultKind::ChargeOverCurrent => "charge overcurrent: charging current exceeded the limit",
+        FaultKind::DischargeOverCurrent => {
+            "discharge overcurrent: discharge current exceeded the limit"
+        }
+        FaultKind::Overtemperature => "overtemperature: a sensor exceeded the temperature limit",
+        FaultKind::Undertemperature => {
+            "undertemperature: a sensor fell below the temperature limit"
+        }
+        FaultKind::CellImbalance => {
+            "cell imbalance: cell voltage spread above the configured delta"
+        }
+        FaultKind::MeasurementInvalid => "invalid measurements: AFE data missing or implausible",
+        FaultKind::AfeCommunication => "AFE communication loss: monitor chain not responding",
+        FaultKind::HvilOpen => "HVIL open: high-voltage interlock loop interrupted",
+        FaultKind::IsolationFault => "isolation fault: pack-to-chassis isolation compromised",
+        FaultKind::PrechargeTimeout => "precharge timeout: DC link failed to rise in time",
+        FaultKind::WeldedContactor => "welded contactor: contactor stuck closed",
+        FaultKind::ContactorFault => "contactor fault: feedback does not match command",
+    }
+}
+
 /// Snapshot of the pack state at the moment a fault latched.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct FreezeFrame {
@@ -55,6 +87,7 @@ pub struct FreezeFrame {
 }
 
 /// Circular freeze-frame buffer plus per-code occurrence counters.
+#[derive(Clone)]
 pub struct DiagnosticLog {
     frames: [FreezeFrame; MAX_FREEZE_FRAMES],
     next: usize,
