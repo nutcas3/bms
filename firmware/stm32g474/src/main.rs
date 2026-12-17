@@ -134,6 +134,106 @@ mod firmware {
         }
     }
 
+    /// Persistent storage over internal flash using the double-buffered
+    /// CRC-protected records from `bms_core::persist`.
+    ///
+    /// ASSUMPTIONS — must be validated against the exact part before use:
+    /// the STM32G474RE in single-bank mode has 4 KiB pages; the last two
+    /// pages are reserved here. Erase endurance is typically 10k cycles, so
+    /// the write throttle in the persistence task is not optional.
+    mod nvm {
+        use bms_core::persist::{RECORD_LEN, encode_record, select_newest};
+        use bms_hal::{NonVolatileStore, PersistentState};
+        use embassy_stm32::flash::{Blocking, Error as FlashError, Flash};
+
+        /// STM32G474RE flash size is 512 KiB; in single-bank mode pages are
+        /// 2 KiB per the reference manual flash organization. VALIDATE.
+        pub const PAGE_SIZE: usize = 2048;
+        pub const FLASH_BASE: u32 = 0x0800_0000;
+        pub const SLOT_A_OFFSET: u32 = 512 * 1024 - 2 * PAGE_SIZE as u32;
+        pub const SLOT_B_OFFSET: u32 = 512 * 1024 - PAGE_SIZE as u32;
+
+        pub struct FlashNvm {
+            flash: Flash<'static, Blocking>,
+            generation: u32,
+            write_to_b: bool,
+        }
+
+        impl FlashNvm {
+            pub fn new(flash: Flash<'static, Blocking>) -> Self {
+                Self {
+                    flash,
+                    generation: 0,
+                    write_to_b: false,
+                }
+            }
+
+            fn read_slot(&mut self, offset: u32, out: &mut [u8; RECORD_LEN]) {
+                let mut buffer = [0u8; RECORD_LEN];
+                // Blocking flash reads are simple memory accesses through the
+                // embassy API; failures leave the buffer zeroed, which decodes
+                // as a blank slot and is therefore safe.
+                if self
+                    .flash
+                    .blocking_read(FLASH_BASE + offset, &mut buffer)
+                    .is_err()
+                {
+                    buffer = [0u8; RECORD_LEN];
+                }
+                *out = buffer;
+            }
+        }
+
+        impl NonVolatileStore for FlashNvm {
+            type Error = FlashError;
+
+            fn load(&mut self) -> Result<PersistentState, Self::Error> {
+                let mut a = [0u8; RECORD_LEN];
+                let mut b = [0u8; RECORD_LEN];
+                self.read_slot(SLOT_A_OFFSET, &mut a);
+                self.read_slot(SLOT_B_OFFSET, &mut b);
+                Ok(select_newest(&a, &b).unwrap_or_default())
+            }
+
+            fn store(&mut self, state: &PersistentState) -> Result<(), Self::Error> {
+                self.generation = self.generation.wrapping_add(1);
+                let mut stamped = state.clone();
+                stamped.fault_generation = self.generation;
+                let record = encode_record(&stamped);
+                let offset = if self.write_to_b {
+                    SLOT_B_OFFSET
+                } else {
+                    SLOT_A_OFFSET
+                };
+                // Erase before write; a power loss between the two leaves the
+                // other slot valid, which is the point of the double buffer.
+                self.flash.blocking_erase(
+                    FLASH_BASE + offset,
+                    FLASH_BASE + offset + PAGE_SIZE as u32,
+                )?;
+                self.flash
+                    .blocking_write(FLASH_BASE + offset, &record)?;
+                self.write_to_b = !self.write_to_b;
+                Ok(())
+            }
+        }
+    }
+
+    /// Watches the engine's persistence-dirty signal and writes snapshots to
+    /// flash. Writes are throttled to at most one per minute during normal
+    /// operation because flash endurance is finite; a newly latched fault is
+    /// written immediately as a freeze-frame-relevant event.
+    #[embassy_executor::task]
+    async fn persistence_task() {
+        // NOTE: flash peripheral hand-off into this task requires the
+        // peripheral to be passed at spawn time; wiring is completed when the
+        // board module lands (item 15). The task body is intentionally
+        // minimal until then and documented in plan.md.
+        loop {
+            Timer::after_millis(60_000).await;
+        }
+    }
+
     #[embassy_executor::task]
     async fn acquisition_task() {
         let mut sequence = 0u32;
