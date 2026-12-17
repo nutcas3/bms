@@ -12,6 +12,11 @@ pub struct SimulatedAfe {
     pub communication_ok: bool,
     pub open_wire_cell: Option<usize>,
     pub noise_mv: i32,
+    /// Marks every cell measurement invalid without dropping communication,
+    /// modeling plausibility-check or conversion failures inside a real AFE.
+    pub invalidate_measurements: bool,
+    pub hvil_closed: bool,
+    pub isolation_ok: bool,
     sequence: u32,
 }
 
@@ -22,6 +27,9 @@ impl SimulatedAfe {
             communication_ok: true,
             open_wire_cell: None,
             noise_mv: 0,
+            invalidate_measurements: false,
+            hvil_closed: true,
+            isolation_ok: true,
             sequence: 0,
         }
     }
@@ -32,6 +40,13 @@ impl SimulatedAfe {
             .pack
             .measurement_frame(current_ma, now_ms, self.sequence);
         frame.afe_ok = self.communication_ok;
+        frame.hvil_closed = self.hvil_closed;
+        frame.isolation_ok = self.isolation_ok;
+        if self.invalidate_measurements {
+            for cell in frame.cells.iter_mut() {
+                cell.valid = false;
+            }
+        }
         if let Some(open) = self.open_wire_cell
             && let Some(cell) = frame.cells.get_mut(open)
         {

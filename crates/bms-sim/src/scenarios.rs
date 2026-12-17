@@ -14,6 +14,13 @@ pub enum Scenario {
     AfeCommunicationLoss,
     CellOverVoltage,
     CellUnderVoltage,
+    Overtemperature,
+    DischargeOverCurrent,
+    InvalidMeasurements,
+    OpenWire,
+    HvilOpen,
+    IsolationFault,
+    FaultRecovery,
 }
 
 #[derive(Clone, Debug)]
@@ -52,6 +59,13 @@ pub fn scenario_by_name(name: &str) -> Option<Scenario> {
         "comms-loss" | "afe-loss" => Some(Scenario::AfeCommunicationLoss),
         "cell-ov" | "overvoltage" => Some(Scenario::CellOverVoltage),
         "cell-uv" | "undervoltage" => Some(Scenario::CellUnderVoltage),
+        "overtemp" | "overtemperature" => Some(Scenario::Overtemperature),
+        "overcurrent" | "discharge-overcurrent" => Some(Scenario::DischargeOverCurrent),
+        "invalid" | "invalid-measurements" => Some(Scenario::InvalidMeasurements),
+        "open-wire" => Some(Scenario::OpenWire),
+        "hvil" | "hvil-open" => Some(Scenario::HvilOpen),
+        "isolation" | "isolation-fault" => Some(Scenario::IsolationFault),
+        "recovery" | "fault-recovery" => Some(Scenario::FaultRecovery),
         _ => None,
     }
 }
@@ -68,20 +82,21 @@ pub fn run_scenario(
         pack.link_voltage = pack.pack_voltage(0);
         pack.welded_contactor = true;
     }
-    if scenario == Scenario::CellOverVoltage
-        && let Some(cell) = pack.cells.first_mut()
-    {
-        cell.soc = bms_hal::PercentMilli::clamped(100_000);
-    }
-
     let mut afe = SimulatedAfe::new(pack);
     let mut engine = BmsEngine::new(config.clone()).expect("valid profile");
     let mut rows = Vec::new();
     for step in 0..steps {
         let now = step as u64 * dt_ms;
         let current = match scenario {
-            Scenario::ChargeBalancing => -20_000,
+            Scenario::ChargeBalancing => -10_000,
             Scenario::NormalDischarge | Scenario::CellUnderVoltage => 15_000,
+            Scenario::DischargeOverCurrent => {
+                if now > 100 {
+                    200_000
+                } else {
+                    15_000
+                }
+            }
             _ => 0,
         };
         afe.communication_ok = !(scenario == Scenario::AfeCommunicationLoss && now > 100);
@@ -91,6 +106,36 @@ pub fn run_scenario(
         {
             cell.soc = bms_hal::PercentMilli::clamped(1_000);
         }
+        if scenario == Scenario::CellOverVoltage
+            && now >= 150
+            && let Some(cell) = afe.pack.cells.first_mut()
+        {
+            cell.soc = bms_hal::PercentMilli::clamped(100_000);
+        }
+        if scenario == Scenario::FaultRecovery
+            && let Some(cell) = afe.pack.cells.first_mut()
+        {
+            // Overvoltage only between t=100 and t=400 so the recoverable
+            // trip must first engage and then clear after the stimulus ends.
+            cell.soc = if (100..400).contains(&now) {
+                bms_hal::PercentMilli::clamped(100_000)
+            } else {
+                bms_hal::PercentMilli::clamped(60_000)
+            };
+        }
+        if scenario == Scenario::Overtemperature && now > 100 {
+            // 850 deci-Celsius (85 C) is far above the balancing and
+            // protection thresholds of every profile.
+            afe.pack.temperature_deci_c = 850;
+        }
+        afe.invalidate_measurements = scenario == Scenario::InvalidMeasurements && now > 100;
+        afe.open_wire_cell = if scenario == Scenario::OpenWire && now > 100 {
+            Some(1)
+        } else {
+            None
+        };
+        afe.hvil_closed = !(scenario == Scenario::HvilOpen && now > 100);
+        afe.isolation_ok = !(scenario == Scenario::IsolationFault && now > 100);
         let frame = afe.frame(current, now);
         let bms_command = if now == 20 {
             if scenario == Scenario::ChargeBalancing {
@@ -214,5 +259,78 @@ mod tests {
             10,
         );
         assert!(rows.iter().any(|row| row.state == PackState::FaultLatched));
+    }
+    #[test]
+    fn overtemperature_trips_fault() {
+        let rows = run_scenario(
+            profiles::synthetic_test(),
+            Scenario::Overtemperature,
+            150,
+            10,
+        );
+        assert!(
+            rows.iter().any(|row| row.faults != 0),
+            "overtemperature stimulus must raise a fault"
+        );
+    }
+
+    #[test]
+    fn discharge_overcurrent_trips_fault() {
+        let rows = run_scenario(
+            profiles::synthetic_test(),
+            Scenario::DischargeOverCurrent,
+            150,
+            10,
+        );
+        assert!(
+            rows.iter().any(|row| row.faults != 0),
+            "200 A through a small test pack must raise an overcurrent fault"
+        );
+    }
+
+    #[test]
+    fn invalid_measurements_trip_fault() {
+        let rows = run_scenario(
+            profiles::synthetic_test(),
+            Scenario::InvalidMeasurements,
+            150,
+            10,
+        );
+        assert!(rows.iter().any(|row| row.faults != 0));
+    }
+
+    #[test]
+    fn open_wire_trips_fault() {
+        let rows = run_scenario(profiles::synthetic_test(), Scenario::OpenWire, 150, 10);
+        assert!(rows.iter().any(|row| row.faults != 0));
+    }
+
+    #[test]
+    fn hvil_open_trips_fault() {
+        let rows = run_scenario(profiles::synthetic_test(), Scenario::HvilOpen, 150, 10);
+        assert!(rows.iter().any(|row| row.faults != 0));
+    }
+
+    #[test]
+    fn isolation_fault_trips() {
+        let rows = run_scenario(
+            profiles::synthetic_test(),
+            Scenario::IsolationFault,
+            150,
+            10,
+        );
+        assert!(rows.iter().any(|row| row.faults != 0));
+    }
+
+    #[test]
+    fn fault_recovery_clears_after_stimulus_ends() {
+        let rows = run_scenario(profiles::synthetic_test(), Scenario::FaultRecovery, 200, 10);
+        let faulted = rows.iter().any(|row| row.faults != 0);
+        assert!(faulted, "the overvoltage stimulus must raise a fault");
+        let last = rows.last().unwrap();
+        assert_eq!(
+            last.faults, 0,
+            "once the stimulus ends the recoverable fault must clear"
+        );
     }
 }
