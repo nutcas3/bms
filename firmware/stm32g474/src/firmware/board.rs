@@ -104,3 +104,26 @@ pub fn scale_current(adc_mv: i32) -> bms_hal::MilliAmps {
 pub fn scale_high_voltage(adc_mv: i32, divider: &DividerScaling) -> bms_hal::MilliVolts {
     bms_hal::MilliVolts(adc_mv * divider.ratio_x1000 as i32 / 1_000)
 }
+
+/// Contactor coil drive configuration. Contactors need full voltage to
+/// pull in but only a fraction to hold; driving them at full voltage
+/// continuously wastes several watts per coil and overheats them.
+pub struct ContactorDrive {
+    /// Time at 100% duty before dropping to hold, in milliseconds.
+    pub pull_in_ms: u32,
+    /// Hold duty in percent (permille would be overkill at this precision).
+    pub hold_percent: u32,
+}
+
+pub const NEGATIVE_DRIVE: ContactorDrive = ContactorDrive {
+    pull_in_ms: 150,
+    hold_percent: 45,
+};
+pub const PRECHARGE_DRIVE: ContactorDrive = ContactorDrive {
+    pull_in_ms: 100,
+    hold_percent: 50,
+};
+pub const MAIN_DRIVE: ContactorDrive = ContactorDrive {
+    pull_in_ms: 150,
+    hold_percent: 45,
+};
