@@ -17,6 +17,12 @@ pub const STTMPAD: u8 = 0x30;
 
 pub const CELLS_PER_BOARD: usize = 12;
 pub const CELL_REGISTER_BYTES: usize = 18;
+pub const TEMPS_PER_BOARD: usize = 3;
+pub const TEMP_REGISTER_BYTES: usize = 5;
+pub const FLAG_REGISTER_BYTES: usize = 3;
+/// Worst-case cell conversion time documented for the family; production
+/// firmware should poll or use a slightly longer delay.
+pub const CELL_CONVERSION_TIME_US: u32 = 26_000;
 
 pub const fn addressed_command(address: u8, command: u8) -> [u8; 2] {
     [address, command]
@@ -68,6 +74,56 @@ pub fn decode_cell_voltages(
     Ok(())
 }
 
+/// Decodes the RDTMP temperature register. The packing matches the cell
+/// registers (12-bit values, 1.5 mV units) but only three thermistor channels
+/// exist; the raw thermistor voltage is returned because the conversion to
+/// temperature depends on the board-specific divider/NTC choice.
+///
+/// NOTE: bit layout is the best available interpretation pending datasheet
+/// verification (see plan.md acquisition checklist).
+pub fn decode_temperatures(
+    data: &[u8],
+    out: &mut [MilliVolts; TEMPS_PER_BOARD],
+) -> Result<(), DecodeError> {
+    if data.len() < TEMP_REGISTER_BYTES {
+        return Err(DecodeError::Truncated);
+    }
+    for (index, output) in out.iter_mut().enumerate().take(TEMPS_PER_BOARD) {
+        let byte = index * 3 / 2;
+        let raw = if index % 2 == 0 {
+            data[byte] as u16 | (((data[byte + 1] as u16) & 0x0f) << 8)
+        } else {
+            ((data[byte] as u16) >> 4) | ((data[byte + 1] as u16) << 4)
+        };
+        *output = MilliVolts((raw * 3 / 2) as i32);
+    }
+    Ok(())
+}
+
+/// Per-cell undervoltage/overvoltage flag bits decoded from RDFLG.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct CellFlags {
+    pub undervoltage: u16,
+    pub overvoltage: u16,
+    pub open_wire: u16,
+}
+
+/// Decodes the RDFLG flag register into per-cell bit sets.
+///
+/// NOTE: the exact bit assignment must be validated against the datasheet
+/// before hardware use; this layout follows the family convention of one
+/// flag bit per cell, low cell first.
+pub fn decode_flags(data: &[u8]) -> CellFlags {
+    let mut flags = CellFlags::default();
+    if data.len() < FLAG_REGISTER_BYTES {
+        return flags;
+    }
+    let word = data[0] as u32 | ((data[1] as u32) << 8) | ((data[2] as u32) << 16);
+    flags.undervoltage = (word & 0x0fff) as u16;
+    flags.overvoltage = ((word >> 12) & 0x0fff) as u16;
+    flags
+}
+
 pub struct Ltc6802<SPI> {
     spi: SPI,
     pub address: u8,
@@ -109,6 +165,35 @@ where
         let mut voltages = [MilliVolts::ZERO; CELLS_PER_BOARD];
         debug_assert!(decode_cell_voltages(&data, &mut voltages).is_ok());
         Ok(voltages)
+    }
+
+    /// Reads the configuration register back. Comparing the readback against
+    /// the intended configuration is the standard way to detect a broken
+    /// device or stuck SPI bits on this legacy family, which has no PEC.
+    pub fn read_config(&mut self) -> Result<[u8; 6], SPI::Error> {
+        let command = [self.address, RDCFG];
+        let mut data = [0u8; 6];
+        self.spi
+            .transaction(&mut [Operation::Write(&command), Operation::Read(&mut data)])?;
+        Ok(data)
+    }
+
+    pub fn read_temperatures(&mut self) -> Result<[MilliVolts; TEMPS_PER_BOARD], SPI::Error> {
+        let command = [self.address, RDTMP];
+        let mut data = [0u8; TEMP_REGISTER_BYTES];
+        self.spi
+            .transaction(&mut [Operation::Write(&command), Operation::Read(&mut data)])?;
+        let mut out = [MilliVolts::ZERO; TEMPS_PER_BOARD];
+        debug_assert!(decode_temperatures(&data, &mut out).is_ok());
+        Ok(out)
+    }
+
+    pub fn read_flags(&mut self) -> Result<CellFlags, SPI::Error> {
+        let command = [self.address, RDFLG];
+        let mut data = [0u8; FLAG_REGISTER_BYTES];
+        self.spi
+            .transaction(&mut [Operation::Write(&command), Operation::Read(&mut data)])?;
+        Ok(decode_flags(&data))
     }
 }
 
@@ -213,5 +298,25 @@ mod tests {
         let spi = device.release();
         assert_eq!(spi.transactions, 1);
         assert_eq!(&spi.last_write[..spi.last_write_len], &[0x80, RDCV]);
+    }
+    #[test]
+    fn decodes_temperature_channels_with_cell_packing() {
+        // 12-bit raw 2000 -> 3000 mV in the same packing as cell voltages.
+        let raw = 2_000u16;
+        let data = [(raw & 0xff) as u8, ((raw >> 8) & 0x0f) as u8, 0, 0, 0];
+        let mut out = [MilliVolts::ZERO; TEMPS_PER_BOARD];
+        decode_temperatures(&data, &mut out).unwrap();
+        assert_eq!(out[0].raw(), 3_000);
+    }
+
+    #[test]
+    fn decodes_flag_register_into_uv_ov_bitsets() {
+        // UV bits in the low 12 bits, OV in the next 12; bit 12 of the word
+        // (OV for cell 0) sits in bit 4 of byte 1.
+        let data = [0x01, 0x10, 0x00];
+        let flags = decode_flags(&data);
+        assert_eq!(flags.undervoltage & 1, 1);
+        assert_eq!(flags.overvoltage & 1, 1, "bit 12 of the word is OV cell 0");
+        assert_eq!(decode_flags(&[0, 0]), CellFlags::default());
     }
 }
