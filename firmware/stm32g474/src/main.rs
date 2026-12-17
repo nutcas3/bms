@@ -3,6 +3,9 @@
 
 #[cfg(all(target_arch = "arm", target_os = "none"))]
 mod firmware {
+    mod board;
+    use board::PeripheralRefs;
+
     use core::sync::atomic::{AtomicU32, Ordering};
 
     use bms_core::telemetry::{
@@ -11,13 +14,12 @@ mod firmware {
     };
     use bms_core::{BmsCommand, BmsEngine, profiles};
     use bms_hal::{
-        CellMeasurement, ContactorCommand, DeciCelsius, MeasurementFrame, MilliAmps, MilliVolts,
-        Milliseconds,
+        CellMeasurement, ContactorCommand, DeciCelsius, MeasurementFrame, MilliVolts, Milliseconds,
     };
     use defmt::info;
     use defmt_rtt as _;
     use embassy_executor::Spawner;
-    use embassy_stm32::gpio::{Level, Output, Speed};
+    use embassy_stm32::gpio::Output;
     use embassy_stm32::peripherals::FDCAN1;
     use embassy_stm32::time::Hertz;
     use embassy_stm32::{Config, bind_interrupts, can};
@@ -70,6 +72,11 @@ mod firmware {
     const CAN_ID_CELL_BASE: u32 = 0xB100;
     const CAN_ID_CHARGER: u32 = 0x1806_E5F4;
 
+    /// Placeholder acquisition shaped like the real pipeline: raw ADC
+    /// millivolts pass through the board scaling helpers exactly as they
+    /// will once the SPI/ADC wiring (plan item 15) replaces the simulated
+    /// raw values. Cell voltages remain fixed placeholders until the AFE
+    /// driver integration.
     fn placeholder_frame(sequence: u32, now_ms: u64) -> MeasurementFrame {
         let mut frame = MeasurementFrame::new(Milliseconds(now_ms), sequence);
         for _ in 0..16 {
@@ -81,9 +88,20 @@ mod firmware {
         for _ in 0..4 {
             frame.temperatures.push(DeciCelsius(250)).ok();
         }
-        frame.pack_voltage = Some(MilliVolts(52_800));
-        frame.link_voltage = Some(MilliVolts(0));
-        frame.current = Some(MilliAmps(0));
+        // Simulated raw ADC readings: 52800/101 = 522 mV at the pin for the
+        // pack divider, zero current means exactly the sensor zero point.
+        let raw_pack_adc_mv = 522;
+        let raw_link_adc_mv = 0;
+        let raw_current_adc_mv = board::CURRENT_SENSOR.zero_mv;
+        frame.pack_voltage = Some(board::scale_high_voltage(
+            raw_pack_adc_mv,
+            &board::PACK_DIVIDER,
+        ));
+        frame.link_voltage = Some(board::scale_high_voltage(
+            raw_link_adc_mv,
+            &board::LINK_DIVIDER,
+        ));
+        frame.current = Some(board::scale_current(raw_current_adc_mv));
         frame
     }
 
@@ -141,6 +159,10 @@ mod firmware {
     /// the STM32G474RE in single-bank mode has 4 KiB pages; the last two
     /// pages are reserved here. Erase endurance is typically 10k cycles, so
     /// the write throttle in the persistence task is not optional.
+    // Intentionally not yet instantiated: the flash peripheral hand-off is
+    // wired when the board module lands (plan item 15). The implementation is
+    // compile-checked here so API drift is caught early.
+    #[allow(dead_code)]
     mod nvm {
         use bms_core::persist::{RECORD_LEN, encode_record, select_newest};
         use bms_hal::{NonVolatileStore, PersistentState};
@@ -207,12 +229,9 @@ mod firmware {
                 };
                 // Erase before write; a power loss between the two leaves the
                 // other slot valid, which is the point of the double buffer.
-                self.flash.blocking_erase(
-                    FLASH_BASE + offset,
-                    FLASH_BASE + offset + PAGE_SIZE as u32,
-                )?;
                 self.flash
-                    .blocking_write(FLASH_BASE + offset, &record)?;
+                    .blocking_erase(FLASH_BASE + offset, FLASH_BASE + offset + PAGE_SIZE as u32)?;
+                self.flash.blocking_write(FLASH_BASE + offset, &record)?;
                 self.write_to_b = !self.write_to_b;
                 Ok(())
             }
@@ -387,15 +406,24 @@ mod firmware {
         let can_bus = can_configurator.start(can::OperatingMode::NormalOperationMode);
         let (can_tx, can_rx, _) = can_bus.split();
 
-        let led = Output::new(p.PA5, Level::Low, Speed::Low);
-        let negative = Output::new(p.PB0, Level::Low, Speed::Low);
-        let precharge = Output::new(p.PB1, Level::Low, Speed::Low);
-        let main_positive = Output::new(p.PB2, Level::Low, Speed::Low);
+        let board = board::Board::new(PeripheralRefs {
+            pa5: p.PA5,
+            pb0: p.PB0,
+            pb1: p.PB1,
+            pb2: p.PB2,
+        });
+        let led = board.led;
+        let contactors = board.contactors;
 
         spawner.spawn(acquisition_task().expect("acquisition task token"));
         spawner.spawn(protection_task().expect("protection task token"));
         spawner.spawn(
-            contactor_task(negative, precharge, main_positive).expect("contactor task token"),
+            contactor_task(
+                contactors.negative,
+                contactors.precharge,
+                contactors.main_positive,
+            )
+            .expect("contactor task token"),
         );
         spawner.spawn(can_tx_task(can_tx).expect("can tx task token"));
         spawner.spawn(can_rx_task(can_rx).expect("can rx task token"));
