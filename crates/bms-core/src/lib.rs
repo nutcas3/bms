@@ -1,6 +1,7 @@
 #![no_std]
 
 pub mod balance;
+pub mod charger;
 pub mod config;
 pub mod contactor;
 pub mod diagnostics;
