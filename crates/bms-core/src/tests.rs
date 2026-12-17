@@ -728,3 +728,93 @@ fn persistence_dirty_flags_soc_drift_and_clears_after_write() {
         "the dirty flag must clear once the host confirms the write"
     );
 }
+
+#[test]
+fn frame_scheduler_produces_fast_and_slow_frames_at_configured_periods() {
+    use crate::telemetry::FrameScheduler;
+    let mut scheduler = FrameScheduler::new(4, 10, 100);
+    let first = scheduler.update(Milliseconds(0));
+    assert!(first.fast && first.slow);
+    assert_eq!(first.cell_index, Some(0));
+
+    let mut fast_count = 0;
+    let mut slow_count = 0;
+    let mut cell_indices = [u8::MAX; 8];
+    let mut cell_count = 0usize;
+    for t in 1..=200u64 {
+        let schedule = scheduler.update(Milliseconds(t));
+        fast_count += schedule.fast as usize;
+        slow_count += schedule.slow as usize;
+        if let Some(index) = schedule.cell_index {
+            cell_indices[cell_count] = index;
+            cell_count += 1;
+        }
+    }
+    // Fast frames every 10 ms over 200 ms after the initial frame: 20.
+    assert_eq!(fast_count, 20);
+    // Slow frames every 100 ms: 2.
+    assert_eq!(slow_count, 2);
+    // Cell indices rotate through the four series cells.
+    assert_eq!(&cell_indices[..cell_count], &[1, 2]);
+}
+
+#[test]
+fn can_command_decoding_roundtrips_and_rejects_unknown_bytes() {
+    use crate::telemetry::{
+        CAN_CMD_CHARGE, CAN_CMD_CLEAR_FAULTS, CAN_CMD_DISABLE, CAN_CMD_ENABLE, CAN_CMD_SLEEP,
+        decode_command_frame,
+    };
+    assert_eq!(
+        decode_command_frame(&[CAN_CMD_ENABLE]),
+        Some(BmsCommand::RequestEnable)
+    );
+    assert_eq!(
+        decode_command_frame(&[CAN_CMD_DISABLE]),
+        Some(BmsCommand::RequestShutdown)
+    );
+    assert_eq!(
+        decode_command_frame(&[CAN_CMD_CHARGE]),
+        Some(BmsCommand::RequestCharge)
+    );
+    assert_eq!(
+        decode_command_frame(&[CAN_CMD_CLEAR_FAULTS]),
+        Some(BmsCommand::ClearFaults)
+    );
+    assert_eq!(
+        decode_command_frame(&[CAN_CMD_SLEEP]),
+        Some(BmsCommand::RequestSleep)
+    );
+    assert_eq!(decode_command_frame(&[]), None);
+    assert_eq!(decode_command_frame(&[0]), None);
+    assert_eq!(decode_command_frame(&[99]), None);
+}
+
+#[test]
+fn engine_reports_frame_schedule_in_output() {
+    let config = profiles::synthetic_test();
+    let mut engine = BmsEngine::new(config.clone()).unwrap();
+    let values = [3_300, 3_300, 3_300, 3_300];
+    let f = frame(config.series_count, &values, 0);
+    let first = engine.step(&f, BmsCommand::None, Milliseconds(0));
+    assert!(first.frame_schedule.fast);
+    assert!(first.frame_schedule.slow);
+    let second = engine.step(&f, BmsCommand::None, Milliseconds(1));
+    assert!(
+        !second.frame_schedule.fast,
+        "fast frame must not be due again after 1 ms"
+    );
+}
+
+#[test]
+fn slow_frame_encodes_full_fault_bitset_and_power_limits() {
+    use crate::telemetry::TelemetrySnapshot;
+    use crate::telemetry::encode_slow_frame;
+    let mut snapshot = TelemetrySnapshot::default();
+    snapshot.faults.0 = 0x0001_0203;
+    snapshot.power_limits.charge = MilliAmps(12_000);
+    snapshot.power_limits.discharge = MilliAmps(34_000);
+    let encoded = encode_slow_frame(&snapshot);
+    assert_eq!(&encoded[0..4], &[0x03, 0x02, 0x01, 0x00]);
+    assert_eq!(u16::from_le_bytes([encoded[4], encoded[5]]), 120);
+    assert_eq!(u16::from_le_bytes([encoded[6], encoded[7]]), 340);
+}

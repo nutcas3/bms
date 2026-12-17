@@ -10,7 +10,7 @@ use crate::estimate::{PowerLimits, SocEstimator, power_limits};
 use crate::fault::{FaultKind, FaultManager, FaultSet};
 use crate::state::{BmsCommand, PackState};
 use crate::stats::collect;
-use crate::telemetry::{TelemetrySnapshot, charger_target};
+use crate::telemetry::{FrameSchedule, FrameScheduler, TelemetrySnapshot, charger_target};
 
 #[derive(Clone, Debug)]
 pub struct EngineOutput {
@@ -23,6 +23,7 @@ pub struct EngineOutput {
     pub telemetry: TelemetrySnapshot,
     pub charger_command: ChargerCommand,
     pub persistence_dirty: bool,
+    pub frame_schedule: FrameSchedule,
 }
 
 pub struct BmsEngine {
@@ -32,6 +33,7 @@ pub struct BmsEngine {
     sequencer: PrechargeSequencer,
     estimator: SocEstimator,
     balancing: BalancingController,
+    scheduler: FrameScheduler,
     contactor_command: ContactorCommand,
     last_charge_command: bool,
     pending_open_since: Option<Milliseconds>,
@@ -46,6 +48,11 @@ pub struct BmsEngine {
 impl BmsEngine {
     pub fn new(config: PackConfig) -> Result<Self, ConfigError> {
         config.validate()?;
+        let scheduler = FrameScheduler::new(
+            config.series_count,
+            config.telemetry.fast_frame_period_ms,
+            config.telemetry.slow_frame_period_ms,
+        );
         Ok(Self {
             config,
             state: PackState::Init,
@@ -53,6 +60,7 @@ impl BmsEngine {
             sequencer: PrechargeSequencer::default(),
             estimator: SocEstimator::new(PercentMilli::clamped(50_000)),
             balancing: BalancingController::new(),
+            scheduler,
             contactor_command: ContactorCommand::OPEN,
             last_charge_command: false,
             pending_open_since: None,
@@ -263,6 +271,8 @@ impl BmsEngine {
             self.persistence_dirty = true;
         }
 
+        let frame_schedule = self.scheduler.update(now);
+
         EngineOutput {
             state: self.state,
             active_faults: self.faults.active,
@@ -273,6 +283,7 @@ impl BmsEngine {
             telemetry,
             charger_command,
             persistence_dirty: self.persistence_dirty,
+            frame_schedule,
         }
     }
 
