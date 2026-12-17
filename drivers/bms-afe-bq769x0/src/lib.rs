@@ -15,6 +15,90 @@ pub const CC_CFG: u8 = 0x0b;
 pub const VC1_HI: u8 = 0x0c;
 pub const BAT_HI: u8 = 0x2a;
 pub const TS1_HI: u8 = 0x2c;
+pub const TS2_HI: u8 = 0x2e;
+pub const TS3_HI: u8 = 0x30;
+pub const CC_HI: u8 = 0x32;
+pub const ADCGAIN1: u8 = 0x50;
+pub const ADCOFFSET: u8 = 0x51;
+pub const ADCGAIN2: u8 = 0x59;
+
+// SYS_STAT bits.
+pub const STAT_CC_READY: u8 = 0x80;
+pub const STAT_DEVICE_XREADY: u8 = 0x20;
+pub const STAT_OVRD_ALERT: u8 = 0x10;
+pub const STAT_UV: u8 = 0x08;
+pub const STAT_OV: u8 = 0x04;
+pub const STAT_SCD: u8 = 0x02;
+pub const STAT_OCD: u8 = 0x01;
+
+// SYS_CTRL2 bits.
+pub const CTRL2_DELAY_DIS: u8 = 0x80;
+pub const CTRL2_CC_EN: u8 = 0x40;
+pub const CTRL2_CC_ONESHOT: u8 = 0x20;
+pub const CTRL2_DSG_ON: u8 = 0x02;
+pub const CTRL2_CHG_ON: u8 = 0x01;
+
+/// Decoded protection status from SYS_STAT.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProtectionStatus {
+    pub undervoltage: bool,
+    pub overvoltage: bool,
+    pub short_circuit: bool,
+    pub overcurrent_discharge: bool,
+    pub coulomb_counter_ready: bool,
+    pub external_fault: bool,
+}
+
+pub fn decode_status(byte: u8) -> ProtectionStatus {
+    ProtectionStatus {
+        undervoltage: byte & STAT_UV != 0,
+        overvoltage: byte & STAT_OV != 0,
+        short_circuit: byte & STAT_SCD != 0,
+        overcurrent_discharge: byte & STAT_OCD != 0,
+        coulomb_counter_ready: byte & STAT_CC_READY != 0,
+        external_fault: byte & (STAT_OVRD_ALERT | STAT_DEVICE_XREADY) != 0,
+    }
+}
+
+/// Decodes the BAT_HI/BAT_LO pack voltage register pair. The pack voltage
+/// uses a different scaling than the cell channels: 4 bits of gain-scaled
+/// ADC data per the family data format, simplified here to the nominal
+/// 6.27 mV-per-count approximation pending calibration support.
+pub fn decode_pack_voltage(hi: u8, lo: u8) -> MilliVolts {
+    let raw = (((hi as u16) & 0x0f) << 8) | lo as u16;
+    MilliVolts(raw as i32 * 627 / 100)
+}
+
+/// Decodes the TS_HI/TS_LO thermistor register pair. The raw value is an
+/// ADC voltage ratio; conversion to temperature is board-specific, so the
+/// 382 uV-unit voltage is returned like the cell channels.
+pub fn decode_temperature(hi: u8, lo: u8) -> MilliVolts {
+    decode_cell_adc(hi, lo)
+}
+
+/// Decodes the CC_HI/CC_LO coulomb-counter pair. The count integrates over
+/// the 250 ms conversion period; units depend on the sense resistor, so the
+/// raw signed count is returned and board integration applies the scaling.
+pub fn decode_cc_count(hi: u8, lo: u8) -> i16 {
+    i16::from_le_bytes([lo, hi])
+}
+
+/// CRC-8 (polynomial 0x07, MSB-first) as used by the BQ769x0 in CRC-enabled
+/// I2C mode. The CRC covers address/register/data bytes per transaction.
+pub fn crc8(data: &[u8]) -> u8 {
+    let mut crc = 0u8;
+    for &byte in data {
+        crc ^= byte;
+        for _ in 0..8 {
+            crc = if crc & 0x80 != 0 {
+                (crc << 1) ^ 0x07
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
 
 pub const MAX_DEVICE_CELLS: usize = 15;
 
@@ -115,6 +199,69 @@ where
         self.i2c.write_read(self.address, &[SYS_STAT], &mut data)?;
         Ok(data[0])
     }
+
+    pub fn read_protection_status(&mut self) -> Result<ProtectionStatus, I2C::Error> {
+        Ok(decode_status(self.read_status()?))
+    }
+
+    /// Clears latched protection status bits by writing the mask back to
+    /// SYS_STAT, the documented clear mechanism of the family.
+    pub fn clear_status(&mut self, bits: u8) -> Result<(), I2C::Error> {
+        self.i2c.write(self.address, &[SYS_STAT, bits])
+    }
+
+    pub fn read_pack_voltage(&mut self) -> Result<MilliVolts, I2C::Error> {
+        let mut data = [0u8; 2];
+        self.i2c.write_read(self.address, &[BAT_HI], &mut data)?;
+        Ok(decode_pack_voltage(data[0], data[1]))
+    }
+
+    pub fn read_temperature(&mut self, ts_register_hi: u8) -> Result<MilliVolts, I2C::Error> {
+        let mut data = [0u8; 2];
+        self.i2c
+            .write_read(self.address, &[ts_register_hi], &mut data)?;
+        Ok(decode_temperature(data[0], data[1]))
+    }
+
+    /// Reads the instantaneous coulomb-counter count and clears the CC_READY
+    /// flag, the documented consume sequence.
+    pub fn read_coulomb_count(&mut self) -> Result<i16, I2C::Error> {
+        let mut data = [0u8; 2];
+        self.i2c.write_read(self.address, &[CC_HI], &mut data)?;
+        self.clear_status(STAT_CC_READY)?;
+        Ok(decode_cc_count(data[0], data[1]))
+    }
+
+    fn read_sys_ctrl2(&mut self) -> Result<u8, I2C::Error> {
+        let mut data = [0u8; 1];
+        self.i2c.write_read(self.address, &[SYS_CTRL2], &mut data)?;
+        Ok(data[0])
+    }
+
+    fn write_sys_ctrl2(&mut self, value: u8) -> Result<(), I2C::Error> {
+        self.i2c.write(self.address, &[SYS_CTRL2, value])
+    }
+
+    /// Enables or disables the charge and discharge FET drive bits while
+    /// preserving unrelated control bits. Clearing both FETs is the normal
+    /// protective reaction; the BMS core decides when.
+    pub fn set_fets(&mut self, charge: bool, discharge: bool) -> Result<(), I2C::Error> {
+        let mut ctrl2 = self.read_sys_ctrl2()?;
+        ctrl2 &= !(CTRL2_CHG_ON | CTRL2_DSG_ON);
+        if charge {
+            ctrl2 |= CTRL2_CHG_ON;
+        }
+        if discharge {
+            ctrl2 |= CTRL2_DSG_ON;
+        }
+        self.write_sys_ctrl2(ctrl2)
+    }
+
+    /// Enables continuous coulomb counting.
+    pub fn enable_coulomb_counter(&mut self) -> Result<(), I2C::Error> {
+        let ctrl2 = self.read_sys_ctrl2()? | CTRL2_CC_EN;
+        self.write_sys_ctrl2(ctrl2)
+    }
 }
 
 impl<I2C> CellMonitorBlocking for Bq769x0<I2C>
@@ -176,5 +323,36 @@ mod tests {
         assert_eq!(DeviceVariant::Bq76920.max_cells(), 5);
         assert_eq!(DeviceVariant::Bq76930.max_cells(), 10);
         assert_eq!(DeviceVariant::Bq76940.max_cells(), 15);
+    }
+    #[test]
+    fn decodes_protection_status_bits() {
+        let status = decode_status(STAT_UV | STAT_SCD);
+        assert!(status.undervoltage);
+        assert!(status.short_circuit);
+        assert!(!status.overvoltage);
+        assert!(!status.overcurrent_discharge);
+        assert!(!decode_status(0).undervoltage);
+    }
+
+    #[test]
+    fn decodes_pack_voltage_with_nominal_scaling() {
+        // Raw 1000 * 6.27 mV = 6270 mV.
+        assert_eq!(
+            decode_pack_voltage((1_000 >> 8) as u8, (1_000 & 0xff) as u8).raw(),
+            6_270
+        );
+    }
+
+    #[test]
+    fn decodes_signed_coulomb_count() {
+        assert_eq!(decode_cc_count(0xff, 0xfe), -2);
+        assert_eq!(decode_cc_count(0x00, 0x64), 100);
+    }
+
+    #[test]
+    fn crc8_matches_known_polynomial_vector() {
+        // CRC-8/SMBUS of the ASCII string "123456789" is 0xF4.
+        assert_eq!(crc8(b"123456789"), 0xf4);
+        assert_eq!(crc8(&[]), 0);
     }
 }
