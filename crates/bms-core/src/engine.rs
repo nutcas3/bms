@@ -6,6 +6,7 @@ use bms_hal::{
 use crate::balance::BalancingController;
 use crate::config::{ConfigError, PackConfig};
 use crate::contactor::PrechargeSequencer;
+use crate::diagnostics::{DiagnosticLog, FreezeFrame, dtc_code};
 use crate::estimate::{PowerLimits, SocEstimator, power_limits};
 use crate::fault::{FaultKind, FaultManager, FaultSet};
 use crate::state::{BmsCommand, PackState};
@@ -43,6 +44,8 @@ pub struct BmsEngine {
     last_persisted_discharge_mah: u64,
     last_persisted_latched: FaultSet,
     persistence_dirty: bool,
+    diagnostics: DiagnosticLog,
+    seen_latched: FaultSet,
 }
 
 impl BmsEngine {
@@ -70,6 +73,8 @@ impl BmsEngine {
             last_persisted_discharge_mah: 0,
             last_persisted_latched: FaultSet::NONE,
             persistence_dirty: false,
+            diagnostics: DiagnosticLog::new(),
+            seen_latched: FaultSet::NONE,
         })
     }
 
@@ -99,6 +104,10 @@ impl BmsEngine {
         );
         self.last_persisted_discharge_mah = state.accumulated_discharge_mah.max(0) as u64;
         self.persistence_dirty = false;
+    }
+
+    pub fn diagnostics(&self) -> &DiagnosticLog {
+        &self.diagnostics
     }
 
     /// Marks the snapshot as written; the dirty flag is re-evaluated against
@@ -237,6 +246,42 @@ impl BmsEngine {
         let balancing_mask =
             self.balancing
                 .update(&self.config, frame, all_faults, self.state, now);
+        // Capture a freeze frame whenever a fault first becomes
+        // trip-active or latched. Recoverable trips never enter the latched
+        // bitset, so both sources must be observed; the pack-opening moment
+        // is exactly the state worth capturing.
+        let mut severe_active = FaultSet::NONE;
+        for kind in self.faults.active.iter_kinds() {
+            if crate::fault::severity(kind) >= crate::fault::FaultSeverity::RecoverableTrip {
+                severe_active.insert(kind);
+            }
+        }
+        let capture_candidates = severe_active.0 | self.faults.latched.0;
+        let newly_latched = capture_candidates & !self.seen_latched.0;
+        if newly_latched != 0 {
+            let stats_now = collect(frame).unwrap_or_default();
+            for kind in FaultSet(newly_latched).iter_kinds() {
+                {
+                    self.diagnostics.capture(FreezeFrame {
+                        timestamp: now,
+                        fault_code: dtc_code(kind),
+                        state: self.state,
+                        soc,
+                        pack_voltage: frame.pack_voltage.unwrap_or(stats_now.sum_cell_voltage),
+                        current: frame.current.unwrap_or_default(),
+                        min_cell: stats_now.min_cell,
+                        max_cell: stats_now.max_cell,
+                        active_faults: self.faults.active,
+                        occurrence_count: 0,
+                    });
+                }
+            }
+            self.seen_latched.0 |= newly_latched;
+        }
+        // Once a fault fully recovers (neither active nor latched), forget
+        // it so a genuinely new occurrence captures a fresh frame.
+        self.seen_latched.0 &= capture_candidates;
+
         let stats = collect(frame).unwrap_or_default();
         let charger_enabled =
             self.state == PackState::Charging && self.faults.blocking_faults().is_empty();

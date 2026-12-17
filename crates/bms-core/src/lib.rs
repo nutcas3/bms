@@ -3,6 +3,7 @@
 pub mod balance;
 pub mod config;
 pub mod contactor;
+pub mod diagnostics;
 pub mod engine;
 pub mod estimate;
 pub mod fault;
