@@ -177,145 +177,315 @@ Rule for this project: use external projects as **behavioral and architectural r
 
 ---
 
-## 4. Execution todos
+## 4. Detailed execution plan
 
-### Phase 0 — stabilize and document current baseline
+Conventions used below:
 
-- [x] 1. Finish and verify the in-progress hardening pass.
-  - `cargo fmt --all`, `cargo test --workspace` (62 tests passing), clippy with warnings denied all pass.
-  - Embedded `cargo check` for `thumbv7em-none-eabihf` passes.
-  - Focused regression tests cover every hardening change.
+- **File targets** name the exact crate/module to change.
+- **API** blocks describe the intended public surface before implementation.
+- **Tests** list concrete test names to add; every item requires green
+  `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`.
+- **Verify** commands must pass before committing; one descriptive commit per item.
+- Items are ordered so each builds on the previous. Items marked **[hw]**
+  cannot be fully validated without physical hardware and must land behind
+  feature gates or documented assumptions instead of blocking progress.
 
-- [x] 2. Add repository documentation.
-  - `README.md` added with architecture, crate layout, host/simulator/embedded commands, flashing notes, safety limitations, and reference policy.
-  - Remaining: explicit STM32G474 pinout assumptions table and extension-point list (tracked under item 15/17).
+Global verification gate (run for every item):
 
-### Phase 1 — complete core safety behavior
+```
+cargo fmt --all -- --check
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo check -p bms-firmware-stm32g474 --target thumbv7em-none-eabihf
+cargo build -p bms-firmware-stm32g474 --target thumbv7em-none-eabihf --release
+```
 
-- [x] 3. Complete the fault action matrix.
-  - Severity ladder implemented: warning, derate, recoverable trip, permanent latch.
-  - Staged response: limits zeroed immediately, contactors open after configurable soft-disconnect delay; severe faults (welded, precharge timeout, HVIL, isolation, AFE loss, invalid measurements, extreme overcurrent) bypass the delay.
-  - Tests cover fault kinds, recovery hysteresis, and staged opening.
+---
 
-- [x] 4. Improve contactor sequencing.
-  - `ContactorFeedback` consumed with actuation-time-aware mismatch detection.
-  - Welded detection both before closing (link already at pack voltage) and after opening (link fails to decay past `weld_check_ms`).
-  - Correct ordering: negative → settle → precharge → rise verification → main close → configurable overlap → precharge release.
-  - Remaining: contactor-driver pull-in/hold PWM behavior (moved to firmware item 16).
+### Item 11a — Host-side diagnostic CLI [pure software, no hardware needed]
 
-- [x] 5. Improve estimation.
-  - Parallel capacity correctly scales coulomb counting.
-  - Charge/discharge throughput and cycle-count tracking added (`BatteryStatistics`).
-  - Resistance-aware voltage-sag CCL/DCL limiting added.
-  - Persistent SoC restore implemented via `import_persistent_state`.
-  - Remaining: measured-capacity SoH, temperature/SoC derate curves, estimator trait for future EKF.
+**Goal**: inspect freeze frames, DTC occurrence counters, and persistent state
+from the host simulator CLI.
 
-- [x] 6. Improve balancing.
-  - Stateful `BalancingController` with enter/exit hysteresis (exit at half the entry delta) and refresh scheduling.
-  - Per-segment simultaneous limits, open-wire/invalid/overtemp suppression already present and now held stable between refreshes.
-  - Thermal suppression groundwork present in sim; balancing-resistor thermal modeling per-AFE remains open.
+**File targets**: `src/main.rs` (root CLI), `crates/bms-sim/src/scenarios.rs`,
+`crates/bms-core/src/diagnostics.rs`.
 
-### Phase 2 — make simulation realistic
+**Detailed steps**:
 
-- [x] 7. Correct and enrich the virtual battery model.
-  - Exact inverse OCV via binary search over the core chemistry tables.
-  - Lumped thermal dynamics (I²R heating, balancing bleed heat, Newtonian cooling).
-  - Deterministic current-sensor offset/noise injection; open-wire and comms-loss injection already present.
-  - Contactor feedback simulation present (incl. welded-following mode).
-  - Remaining: sensor dropout/drift injection, per-cell temperature distribution.
+1. Add `bms diag` subcommand parsing in `src/main.rs`:
+   - `bms diag run --scenario <name> --profile <name>` runs a scenario and then
+     prints the diagnostic log instead of CSV rows.
+   - `bms diag decode --faults <hex>` decodes a fault bitset into named DTCs
+     with severity and description strings.
+2. Add `pub fn describe(kind: FaultKind) -> &'static str` in diagnostics.rs
+   returning one-line human descriptions per fault ("cell overvoltage: at
+   least one cell exceeded the configured OV threshold").
+3. Add `encode_dtc_frame(code: u16, occurrence: u16, status: u8) -> [u8; 8]`
+   CAN encoder for broadcasting the newest DTC.
+4. Print freeze frames oldest-first with all fields formatted in engineering
+   units (V, A, %, deci-C).
 
-- [x] 8. Expand CLI scenarios.
-  - Added: overtemperature, discharge overcurrent, invalid measurements, open-wire, HVIL open, isolation fault, fault recovery.
-  - Remaining: undertemperature, charge overcurrent, long-run coulomb stability, balancing thermal suppression, precharge backout/feedback timeout scenarios.
+**Tests**: `diag_decode_lists_all_named_faults`, golden-output test of the
+freeze-frame formatting for a canned frame, CLI smoke test invoking
+`bms diag run --scenario cell-ov`.
 
-### Phase 3 — persistence, telemetry, diagnostics
+**Acceptance**: after `--scenario welded`, CLI prints a freeze frame with
+DTC 0x0F, correct timestamps, and nonzero pack voltage.
 
-- [x] 9. Implement persistent-state architecture.
-  - Chosen strategy: custom double-buffered CRC-32 records (`bms_core::persist`), keeping the dependency footprint zero in the core; `sequential-storage`/`ekv` remain candidates for the firmware flash backend.
-  - Persistent SoC, throughput, cycle counters, generation counter implemented; engine export/import + dirty tracking implemented.
-  - `SimulatedNvm` with write-failure and corruption injection; tests cover roundtrip, corruption rejection, slot fallback.
-  - Remaining: fault freeze frames/black-box snapshots, flash-backend integration on target.
+---
 
-- [x] 10. Expand telemetry and charger control.
-  - Deterministic fast/slow/cell-rotating `FrameScheduler`; engine reports due frames per step.
-  - Detailed slow status frame (full fault bitset + power limits); fast frame and cell frame encoders.
-  - CAN command decoding (enable/disable/charge/clear-faults/sleep) with malformed-traffic rejection.
-  - Remaining: configurable CAN ID map, Elcon-compatible charger profile abstraction, DBC documentation/cantools validation.
+### Item 11b — DTC broadcast integration [small]
 
-- [ ] 11. Add diagnostics and service interfaces.
-  - Diagnostic trouble-code model.
-  - Freeze-frame capture.
-  - Factory/end-of-line test hooks.
-  - Host-side diagnostic CLI.
-  - Path toward UDS/ISO-TP without overclaiming compliance.
-  - Future OTA gatekeeper states and dual-bank update safety policy.
+1. Extend `FrameScheduler` output with a `dtc: bool` flag raised once per slow
+   period when `DiagnosticLog` is non-empty.
+2. Engine output carries the newest unresolved DTC code.
+3. Test: `engine_broadcasts_newest_dtc_after_latch`.
 
-### Phase 4 — complete AFE driver families
+---
 
-- [ ] 12. Complete LTC6802 support.
-  - Obtain and read the LTC6802-1/LTC6802-2 datasheets.
-  - Validate legacy command/address encoding against `rickygu/openBMS` and `PowerStat/LTC6802`.
-  - Multi-board addressed/daisy-chain support.
-  - Cell, temperature, flag, and open-wire register decoding.
-  - Config readback, conversion timing, error and transaction tests.
+### Item 12 — LTC6802 completion [datasheet-blocked parts marked]
 
-- [ ] 13. Complete ADBMS68xx support.
-  - Obtain and read ADBMS6830, ADBMS2950, and ADBMS6822 datasheets.
-  - Multi-device daisy-chain buffer layout.
-  - isoSPI bridge abstraction and wakeup/idle handling.
-  - Auxiliary/temperature registers, PWM/discharge controls.
-  - ADBMS6811/6820/6830/2950 differences explicitly modeled.
-  - PEC mismatch and communication-loss tests.
+**File targets**: `drivers/bms-afe-ltc6802/src/lib.rs`.
 
-- [ ] 14. Complete BQ769x0 support.
-  - Obtain and read TI BQ76920/30/40 datasheets; consider BQ76952 TRM for future support.
-  - Pack voltage, current, and temperature registers.
-  - Protection status decoding, FET charge/discharge control.
-  - Variant-specific register maps for BQ76920/30/40.
-  - CRC and CRC-less modes, ADC calibration and coulomb-counter semantics.
-  - Mock-I2C transaction tests.
+1. **Multi-board addressing** [software-completable now]:
+   - `Ltc6802Chain<SPI>` struct holding up to 8 board addresses.
+   - Broadcast commands use address 0x00 per the legacy protocol; addressed
+     readback per board.
+   - `read_chain_voltages()` iterating boards into a combined frame.
+   - Test with mock SPI verifying per-board command bytes.
+2. **Open-wire conversion flow**:
+   - `start_open_wire_conversion()` using STOWAD, document that reading back
+   - after `CELL_CONVERSION_TIME_US` cells stuck at 0 or full scale indicate
+     open wires; implement `detect_open_wires(voltages) -> u16` bitmask with
+     documented thresholds.
+   - Tests: synthetic stuck-low and stuck-high patterns.
+3. **Config readback verification**:
+   - `write_config_verified()` writes then reads back and compares, returning
+     a new `ConfigMismatch` error variant.
+   - Test with mock echoing wrong data.
+4. **[datasheet] Validate**: exact RDFLG bit order, RDTMP channel count,
+   command timing, CDC bits in CFGR — update constants and remove the
+   pending-verification notes.
 
-### Phase 5 — real STM32G474 integration
+---
 
-- [ ] 15. Replace placeholder acquisition with real hardware wiring.
-  - SPI/isoSPI interface to selected AFE chain.
-  - Current-sensor ADC or Hall-effect input, NTC temperature inputs.
-  - Pack/link voltage measurements, HVIL and isolation-monitor inputs.
-  - Contactor auxiliary feedback.
-  - Board-specific pin map separated from portable logic.
-  - Confirm exact production board pinout before assigning final pins.
+### Item 13 — ADBMS68xx completion
 
-- [ ] 16. Add STM32 system services.
-  - Independent watchdog service with per-task check-in.
-  - Brownout/reset handling.
-  - NVM persistence using selected flash backend.
-  - Charger-control CAN output, CAN command handling, sleep/wake behavior.
-  - Contactor pull-in/hold PWM driving.
-  - Separate fast acquisition, protection, contactor, telemetry, and housekeeping tasks.
+**File targets**: `drivers/bms-afe-adbms68xx/src/lib.rs`, possibly split into
+`src/pec.rs`, `src/commands.rs`, `src/device.rs` once it exceeds ~600 lines.
 
-- [ ] 17. Add embedded validation tooling.
-  - CI-friendly embedded check/build commands.
-  - Linker/memory-map validation, defmt logging configuration.
-  - probe-rs flashing instructions.
-  - Hardware-in-the-loop test harness.
-  - Board validation checklist modeled after Keelan-Reilly's explicit hardware-dependent matrix.
+1. **Chain-correct read ordering**:
+   - Real isoSPI daisy chains return the *furthest* device first on read.
+   - Add `pub enum ChainOrder { NearestFirst, FurthestFirst }` config knob
+     defaulting to the datasheet-correct order after verification, with the
+     inversion applied in `read_chain_cell_voltages`.
+   - Test asserting reordering behavior for a 3-device chain.
+2. **Wakeup/idle handling**:
+   - `wakeup_chain()` writing a dummy byte pair per device to generate the
+     isoSPI wake pulse; document host must delay `WAKEUP_READY_US` after.
+   - `is_likely_asleep` heuristic is NOT implementable in a pure codec —
+     document that the board integration layer owns wake scheduling.
+3. **Auxiliary/temperature integration**:
+   - `read_aux_voltages()` for RDAUXA/RDAUXB mapping GPIO channels into the
+     measurement frame's temperature slots via board-provided NTC conversion
+     callback trait `NtcConverter { fn convert(mv: MilliVolts) -> DeciCelsius }`.
+   - Provide `pub struct SteinhartHartNtc { a: u32, b: u32, c: u32 }` fixed-point
+     approximation or simple lookup-table implementation in the driver crate.
+   - Tests: lookup-table endpoints and interpolation midpoint.
+4. **PWM discharge integration**:
+   - `write_pwm(duty: &[u8; 12])` writing both halves for TwelveChannel.
+   - Balancing-mask-to-duty conversion helper `mask_to_pwm(mask, active_duty)`.
+   - Tests: full/off/mixed patterns.
+5. **[datasheet] Validate**: exact command set of ADBMS6830 vs LTC6811
+   (ADBMS6830 has different filtering/redundancy registers), ADBMS2950
+   pack-monitor command set as a separate future model, PEC seeding.
 
-### Phase 6 — final safety review and closeout
+---
 
-- [ ] 18. Final review.
-  - Compare implementation against the approved architecture.
-  - Document silicon assumptions not validated on hardware.
-  - Review every fail-safe path.
-  - Review license compatibility for every copied or derived implementation detail.
-  - Run all host and embedded checks.
-  - Confirm no misleading production-safety claims.
-  - Commit the completed workspace.
+### Item 14 — BQ769x0 completion
+
+**File targets**: `drivers/bms-afe-bq769x0/src/lib.rs`.
+
+1. **ADC calibration**:
+   - `read_adc_gain_offset()` reading ADCGAIN1/ADCGAIN2/ADCOFFSET and computing
+     per-device gain/offset correction factors.
+   - `decode_cell_adc_calibrated(hi, lo, gain_x1000, offset_mv)`.
+   - Tests: unity calibration equals legacy decode; non-unity shifts correctly.
+2. **CRC-enabled transactions**:
+   - `Bq769x0Crc` wrapper or `crc_enabled: bool` flag; read path appends CRC
+     verification per the datasheet transaction format; write path appends
+     computed CRC byte.
+   - Mock-I2C test feeding correct and corrupted CRCs.
+3. **Protection configuration**:
+   - `ProtectionConfig` struct (OV/UV threshold and delay enums matching
+     datasheet encodings, OCD/SCD threshold+delay) with
+     `encode_protect_registers()` writing PROTECT1/2/3 and OV/UV TRIP regs.
+   - All bitfield encodings unit-tested against datasheet tables **[datasheet
+     required for the exact field layout]**.
+4. **Coulomb-counter integration**:
+   - `integrate_cc(count, sense_resistor_uohm) -> i32 microamp-hours` helper
+     with documented 250 ms conversion period.
+   - Test: known count + known resistor yields expected uAh.
+5. **Variant initialization**:
+   - `init_variant()` sequencing: verify CELLBAL register count by variant,
+     power-on default checks, document per-variant differences.
+
+---
+
+### Item 15 — Real STM32G474 acquisition wiring **[hw-dependent]**
+
+**File targets**: `firmware/stm32g474/src/` split into `main.rs`,
+`board.rs`, `acquire.rs`, `can_service.rs`, `nvm_service.rs`.
+
+1. **Board module separation** [can do now]:
+   - `board.rs` with a `BoardPins` struct constructed in one place; all
+     peripheral assignments live there; portable logic imports only the
+     struct. Document every pin in a table inside the file:
+     proposed defaults (SPI1 PA5/PA6/PA7 + PA4 CS for AFE, ADC1_IN1 current,
+     ADC1_IN2/3 pack/link dividers, PB0/PB1 contactor feedback inputs,
+     FDCAN1 PA11/PA12 as currently wired).
+   - **Blocking question for the user: confirm actual board pinout.**
+2. **SPI AFE integration** [compilable now, validation needs hw]:
+   - Instantiate `embassy_stm32::spi::Spi` blocking mode for the blocking
+     driver traits, or write an async wrapper implementing
+     `CellMonitorBlocking` on a `&mut` guarded SPI (critical-section mutex).
+   - Replace `placeholder_frame()` in `acquire.rs` with real reads behind
+     `feature = "simulated-hardware"` fallback so host-side compile checks
+     remain meaningful.
+3. **ADC channels**:
+   - Current sensor: ratiometric Hall input 0.5-4.5 V → ±current mapping,
+     configured in board.rs as `(mv_zero, mv_per_amp)`.
+   - Pack/link voltages through documented divider ratios.
+   - Calibration constants in NVM-stored config generation.
+4. **Digital inputs**: HVIL loop input, isolation-monitor status input,
+   contactor auxiliary feedback inputs wired into `ContactorFeedback`.
+5. **Tests/verification**: `cargo check` both with and without the simulated
+   fallback; document logic-analyzer validation steps for hardware.
+
+---
+
+### Item 16 — STM32 system services
+
+1. **Independent watchdog** [compilable now]:
+   - `watchdog.rs` using `embassy_stm32::wdg::IndependentWatchdog`.
+   - Each task (acquisition, protection, contactor, can, housekeeping) sets
+     its bit in a shared `AtomicU32`; a dedicated watchdog task feeds the
+     IWDG only when all bits arrived within the window, then clears them.
+   - Document timeout budget: slowest task period + margin.
+   - Reference: `piersfinlayson/task-watchdog` pattern, reimplemented.
+2. **NVM flash backend** [compilable now]:
+   - `nvm_service.rs` implementing `NonVolatileStore` over
+     `embassy_stm32::flash::Flash` using the last two flash pages as the
+     double-buffer slots with `bms_core::persist` record encoding.
+   - Wear note: 10k erase cycles typical — with the dirty-rate of the engine
+     (1% SoC drift) worst-case write frequency must be computed and documented;
+     add a minimum-write-interval throttle (e.g. persist at most every 60 s
+     plus immediately on latch).
+   - Brownout behavior: erase-then-write ordering and recovery documented.
+3. **CAN command handling** [small]:
+   - `can_rx_task` decodes via `bms_core::telemetry::decode_command_frame`
+     and forwards `BmsCommand` into the engine channel.
+4. **CAN telemetry transmission** [small]:
+   - `can_tx_task` consumes `EngineOutput.frame_schedule` each engine tick:
+     fast frame on fast, slow frame on slow, rotating cell frame, charger
+     frame when charging.
+   - Configurable CAN ID map in `PackConfig.telemetry` (add fields
+     `fast_id`, `slow_id`, `cell_base_id`, `dtc_id`, all defaults derived
+     from `base_can_id`).
+5. **Contactor pull-in/hold** [compilable now]:
+   - `contactor_task` drives pull-in at 100% for a configured ms then drops
+     to PWM hold (TIM channel, e.g. 20 kHz, ~40-60% duty) using embassy PWM;
+     duty configurable per contactor in board.rs.
+6. **Sleep/wake** [partially hw]:
+   - `RequestSleep` state already exists in core; firmware side: stop CAN,
+     put AFE chain to sleep (documented command), enter STOP2 with RTC
+     wake on charger-detect or CAN activity; implement the entry/exit
+     scaffolding with the wake-source specific parts marked **[hw]**.
+
+---
+
+### Item 17 — Embedded validation tooling
+
+1. **CI script** `scripts/verify.sh` running the full gate from section 4
+   header, including both embedded check and build.
+2. **Memory-map validation**: `cargo size` output parsing step asserting
+   flash < 512 K and RAM < 128 K budgets; script fails if exceeded.
+3. **defmt logging**: add defmt traces at fault latch, state transitions,
+   freeze-frame capture; document RTT reading with probe-rs.
+4. **probe-rs docs**: exact commands for flashing/attaching in README.
+5. **HIL harness design doc** in plan-tracking (not git docs): serial-CAN
+   bridge or second STM32 as CAN peer, replaying scenario frames;
+   Virtual-HIL reference for architecture.
+6. **Board validation checklist**: markdown table (pinout confirmed, AFE
+   chain enumerated, contactor feedback verified, HVIL loop test, isolation
+   monitor test, precharge timing measurement, thermal test) — modeled on
+   Keelan-Reilly's matrix; store in `todos/` since it is a working document.
+
+---
+
+### Item 5b — Measured-capacity SoH [pure software, do before firmware]
+
+**File targets**: `crates/bms-core/src/estimate.rs`.
+
+1. Capacity measurement via rest-to-rest coulomb counting:
+   - Track `(soc_anchor, throughput_since_anchor)`.
+   - When a qualified rest period occurs (current below
+     `rest_current_threshold` for `rest_time_ms`) and the OCV-corrected SoC
+     differs from the anchor by > 20 percentage points, compute
+     `measured_capacity = throughput / |delta_soc|`.
+   - Low-pass the estimate: `capacity = 0.9*old + 0.1*new` in fixed point.
+   - `StateOfHealth.capacity_percent = measured / nominal * 100`.
+2. Persist measured capacity in `PersistentState` (extend record layout —
+   bump the reserved bytes at 12..16; decode stays backward compatible by
+   treating zero as unknown).
+3. Tests: simulated full discharge/rest cycle converges capacity estimate;
+   backward-compatible decode of old-format records.
+
+---
+
+### Item 10b — Charger profile abstraction + DBC documentation
+
+1. `crates/bms-core/src/charger.rs`:
+   - `pub trait ChargerProfile { fn encode_command(cmd) -> (u32, [u8;8]); fn decode_status(frame) -> ChargerStatus }`.
+   - `ElconUhfProfile` implementing the documented Elcon IDs
+     (0x1806E5F4 command / 0x18FF50E5 status per public references) behind
+     the profile, flag byte semantics verified against karlding DBC.
+   - `ChargerStatus` struct: output voltage/current, hardware-failure,
+     overheating, input-voltage, no-battery flags.
+2. Charger handshake state machine in engine: wait-for-charger-ready,
+     taper detection near end of charge, fault reaction on charger flags.
+3. `dbc` documentation: write a text DBC-style signal table in plan notes
+     or a `telemetry.dbc` file (not git-tracked unless desired) and validate
+     with cantools locally if available.
+4. Tests: Elcon frame encode/decode roundtrip, taper detection, charger
+   fault propagation into derate.
+
+---
+
+### Item 18 — Final safety review and closeout
+
+Execute only after items above are done or explicitly deferred:
+
+1. Walk every `FaultKind` through the code path: detection → debounce →
+   severity action → contactor response → recovery; document the traced
+   line numbers in the review notes.
+2. Grep-audit every `unwrap`/`panic`/`expect` in `crates/` (excluding tests)
+   and justify or remove each.
+3. Review `unsafe` count (target zero in core/drivers).
+4. License review table: every external reference actually consulted during
+   implementation with license status and what was used (facts only vs code).
+5. Hardware-validation honesty pass over README: every feature not yet
+   validated on hardware explicitly marked.
+6. Final full gate run + scenario sweep over all profiles × all scenarios.
+7. Update plan.md checkboxes; archive session notes.
 
 ---
 
 ## 5. Required document/datasheet acquisition checklist
 
-These are authoritative inputs that web search alone cannot replace:
+These are authoritative inputs that web search alone cannot replace. Several
+implementation items above are marked **[datasheet]** and must not be claimed
+as hardware-validated until the document is read:
 
 - [ ] LTC6802-1/LTC6802-2 datasheet
 - [ ] ADBMS6822 datasheet
@@ -342,23 +512,28 @@ Before writing the next large batch of code, read in this order:
 5. `vedderb/vesc_bms_fw` — balancing prioritization, charge control, sleep, Ah/Wh accounting.
 6. `IvanLi-CN/bq769x0-async-rs` and `romixlab/bq769x0` — Rust BQ driver completeness targets.
 7. `open-batt/openbms-firmware` — EKF/HPPC/model persistence and service protocol direction.
-8. `tweedegolf/sequential-storage` and `embassy-rs/ekv` — choose NVM strategy.
+8. `tweedegolf/sequential-storage` and `embassy-rs/ekv` — NVM backend comparison.
 9. `karlding/elcon-charger-dbc` and `collin80/bms` — charger CAN behavior.
 10. `justinlhudson/embassy-stm32-starter` and task-watchdog references — firmware infrastructure.
 
 ---
 
-## 7. Immediate next implementation order
+## 7. Recommended execution order with current position
 
-Current position in the order (items 1–5 done):
-
-1. ~~Finish baseline verification and documentation.~~
-2. ~~Fix simulator OCV realism and expand fault scenarios.~~
-3. ~~Complete fault action matrix and contactor feedback/sequencing.~~
-4. ~~Choose and implement NVM architecture.~~
-5. ~~Expand telemetry/charger model.~~ (DBC/Elcon profile remaining)
-6. **→ Next: complete one AFE driver family first, preferably ADBMS68xx because it matches the STM32G474 target.**
-7. Wire real STM32G474 hardware abstraction behind feature-gated board configuration.
-8. Add watchdog/persistence/CAN command services.
-9. Add diagnostics/HIL validation.
-10. Final safety/license/hardware-validation review.
+| # | Item | Effort | Hardware needed | Status |
+|---|---|---|---|---|
+| 1 | Baseline verification + docs | done | no | done |
+| 2 | Sim realism + scenarios | done | no | done |
+| 3 | Fault matrix + contactors | done | no | done |
+| 4 | NVM architecture | done | no | done |
+| 5 | Telemetry/charger model | done | no | done (10b remaining) |
+| 6 | **Item 5b measured-capacity SoH** | small | no | **next** |
+| 7 | Item 11a host diagnostic CLI | small | no | pending |
+| 8 | Item 10b charger profile + DBC | medium | no | pending |
+| 9 | Item 14 BQ769x0 calibration/CRC/protections | medium | datasheet | pending |
+| 10 | Item 13 ADBMS68xx chain-order/aux/PWM integration | medium | datasheet | pending |
+| 11 | Item 12 LTC6802 chain/open-wire/readback | medium | datasheet | pending |
+| 12 | Item 16 watchdog + NVM flash + CAN services | medium | compilable without hw | pending |
+| 13 | Item 15 board.rs separation + acquisition wiring | large | pinout confirmation | pending |
+| 14 | Item 17 CI script, memory validation, defmt, probe-rs docs | small | no | pending |
+| 15 | Item 18 final safety review | medium | no | last |
