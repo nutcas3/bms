@@ -28,18 +28,22 @@ impl CellModel {
     }
 
     pub fn open_circuit_voltage(&self) -> MilliVolts {
-        let soc_pm = self.soc.raw();
-        // Invert the coarse OCV tables with a simple chemistry-specific linear approximation
-        // around their usable region. This is sufficient for control-loop simulation.
-        let mv = match self.chemistry {
-            Chemistry::Lfp => 2_500 + soc_pm * 1_150 / 100_000,
-            Chemistry::Nmc | Chemistry::LiIon | Chemistry::Custom => {
-                2_800 + soc_pm * 1_400 / 100_000
+        // Invert the core OCV table exactly by binary search: the table is
+        // monotonic non-decreasing in voltage, so the SoC whose table voltage
+        // is closest below the target reproduces the real curve shape
+        // (including the flat LFP plateau) instead of a linear approximation.
+        let target = self.soc.raw().clamp(0, 100_000);
+        let mut lo = 1_800i32;
+        let mut hi = 4_500i32;
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            if lookup_ocv(self.chemistry, MilliVolts(mid)).raw() <= target {
+                lo = mid;
+            } else {
+                hi = mid;
             }
-        };
-        // Blend toward the core table's own inverse behavior at the ends by clamping only.
-        let _ = lookup_ocv(self.chemistry, MilliVolts(mv));
-        MilliVolts(mv)
+        }
+        MilliVolts(lo)
     }
 
     pub fn terminal_voltage(&self, current_ma: i32) -> MilliVolts {
