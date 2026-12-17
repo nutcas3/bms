@@ -71,6 +71,9 @@ pub struct PersistentState {
     pub accumulated_discharge_mah: i64,
     pub charge_cycles_milli: u32,
     pub fault_generation: u32,
+    /// Capacity learned from rest-to-rest coulomb counting, zero when the
+    /// estimator has not produced a qualified measurement yet.
+    pub measured_capacity_mah: u32,
 }
 
 pub trait NonVolatileStore {

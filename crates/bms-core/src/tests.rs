@@ -278,7 +278,7 @@ fn internal_resistance_uses_milliohm_scaling() {
 
     assert_eq!(
         estimator
-            .state_of_health()
+            .state_of_health(&config)
             .internal_resistance
             .map(|r| r.raw()),
         Some(10)
@@ -628,6 +628,7 @@ fn persistent_record_roundtrips_and_rejects_corruption() {
     use crate::persist::{decode_record, encode_record};
     use bms_hal::PersistentState;
     let state = PersistentState {
+        measured_capacity_mah: 0,
         state_of_charge: Some(PercentMilli::clamped(62_500)),
         accumulated_charge_mah: 12_345,
         accumulated_discharge_mah: 54_321,
@@ -685,6 +686,7 @@ fn engine_export_import_restores_soc_and_throughput() {
     let config = profiles::synthetic_test();
     let mut engine = BmsEngine::new(config.clone()).unwrap();
     let state = PersistentState {
+        measured_capacity_mah: 0,
         state_of_charge: Some(PercentMilli::clamped(77_000)),
         accumulated_charge_mah: 2_000,
         accumulated_discharge_mah: 9_000,
@@ -919,4 +921,67 @@ fn low_soc_tapers_discharge_before_hard_cutoff() {
         .discharge
         .raw();
     assert_eq!(cutoff, 0, "below 2% the hard cutoff applies");
+}
+
+#[test]
+fn capacity_learning_converges_from_rest_to_rest_measurement() {
+    let mut config = profiles::synthetic_test();
+    config.estimator.rest_time_ms = 100;
+    config.estimator.ocv_correction_percent = 0;
+    let mut estimator = SocEstimator::new(PercentMilli::clamped(80_000));
+    // Anchor the first rest at exactly the 65% table point (3850 mV).
+    let rest_high = frame(config.series_count, &[3_850, 3_850, 3_850, 3_850], 0);
+    estimator.update(&config, &rest_high, Milliseconds(0));
+    estimator.update(&config, &rest_high, Milliseconds(200));
+
+    // Discharge exactly 5 Ah (half of the 10 Ah pack): soc drops 50 points.
+    let mut f = frame(config.series_count, &[3_500, 3_500, 3_500, 3_500], 0);
+    f.current = Some(MilliAmps(10_000));
+    let mut now = 200u64;
+    for _ in 0..1800 {
+        now += 1000;
+        estimator.update(&config, &f, Milliseconds(now));
+    }
+
+    // Rest again at exactly the 10% table point (3200 mV): the 55-point span
+    // over 5 Ah of net throughput implies a measured capacity of 9090 mAh.
+    let mut idle = frame(config.series_count, &[3_200, 3_200, 3_200, 3_200], 0);
+    idle.current = Some(MilliAmps(0));
+    estimator.update(&config, &idle, Milliseconds(now + 50));
+    estimator.update(&config, &idle, Milliseconds(now + 300));
+
+    // If the table interpolation puts the two rests 50+20 points apart, a
+    // capacity measurement should exist and land near the nominal 10 Ah.
+    let measured = estimator
+        .measured_capacity_mah()
+        .expect("a 55-point rest-to-rest span must produce a measurement");
+    assert!(
+        (8_500..=9_500).contains(&measured),
+        "measured capacity {measured} should be near 9091 (5 Ah over 55%)"
+    );
+}
+
+#[test]
+fn persistent_capacity_roundtrips_and_old_records_decode_zero() {
+    use crate::persist::{decode_record, encode_record};
+    use bms_hal::PersistentState;
+    let state = PersistentState {
+        measured_capacity_mah: 9_400,
+        ..PersistentState::default()
+    };
+    let decoded = decode_record(&encode_record(&state)).unwrap();
+    assert_eq!(decoded.measured_capacity_mah, 9_400);
+
+    // A record with zeroed capacity bytes (the old reserved layout) decodes
+    // as unknown-capacity rather than failing.
+    let mut legacy = encode_record(&PersistentState {
+        state_of_charge: Some(PercentMilli::clamped(50_000)),
+        ..PersistentState::default()
+    });
+    legacy[12..16].copy_from_slice(&0u32.to_le_bytes());
+    // Re-stamp CRC after mutation so only the semantic difference remains.
+    let crc = crate::persist::crc32(&legacy[..28]);
+    legacy[28..32].copy_from_slice(&crc.to_le_bytes());
+    let decoded = decode_record(&legacy).unwrap();
+    assert_eq!(decoded.measured_capacity_mah, 0);
 }

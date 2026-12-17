@@ -35,7 +35,7 @@ pub fn encode_record(state: &PersistentState) -> [u8; RECORD_LEN] {
     out[4..8].copy_from_slice(&state.fault_generation.to_le_bytes());
     let soc = state.state_of_charge.map(|s| s.raw()).unwrap_or(-1);
     out[8..12].copy_from_slice(&soc.to_le_bytes());
-    // bytes 12..16 reserved, stay zero
+    out[12..16].copy_from_slice(&state.measured_capacity_mah.to_le_bytes());
     out[16..20].copy_from_slice(&(state.accumulated_charge_mah as u32).to_le_bytes());
     out[20..24].copy_from_slice(&(state.accumulated_discharge_mah as u32).to_le_bytes());
     out[24..28].copy_from_slice(&state.charge_cycles_milli.to_le_bytes());
@@ -70,6 +70,7 @@ pub fn decode_record(bytes: &[u8]) -> Option<PersistentState> {
         accumulated_charge_mah: u32::from_le_bytes(bytes[16..20].try_into().ok()?) as i64,
         accumulated_discharge_mah: u32::from_le_bytes(bytes[20..24].try_into().ok()?) as i64,
         charge_cycles_milli: u32::from_le_bytes(bytes[24..28].try_into().ok()?),
+        measured_capacity_mah: u32::from_le_bytes(bytes[12..16].try_into().ok()?),
     })
 }
 

@@ -88,6 +88,7 @@ impl BmsEngine {
             accumulated_discharge_mah: stats.discharge_throughput_mah as i64,
             charge_cycles_milli: stats.cycle_count_milli,
             fault_generation: generation,
+            measured_capacity_mah: self.estimator.measured_capacity_mah().unwrap_or(0),
         }
     }
 
@@ -236,7 +237,9 @@ impl BmsEngine {
             &self.config,
             frame,
             soc,
-            self.estimator.state_of_health().internal_resistance,
+            self.estimator
+                .state_of_health(&self.config)
+                .internal_resistance,
         );
         if self.state == PackState::FaultLatched || self.faults.prevents_closure() {
             limits = PowerLimits::ZERO;

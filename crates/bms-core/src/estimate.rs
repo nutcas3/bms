@@ -50,6 +50,9 @@ pub struct SocEstimator {
     last_average_voltage: Option<MilliVolts>,
     charge_throughput_mas: u64,
     discharge_throughput_mas: u64,
+    net_discharge_mas: i64,
+    capacity_anchor: Option<(PercentMilli, i64)>,
+    measured_capacity_mah: Option<u32>,
 }
 
 impl SocEstimator {
@@ -64,6 +67,9 @@ impl SocEstimator {
             last_average_voltage: None,
             charge_throughput_mas: 0,
             discharge_throughput_mas: 0,
+            net_discharge_mas: 0,
+            capacity_anchor: None,
+            measured_capacity_mah: None,
         }
     }
 
@@ -76,9 +82,17 @@ impl SocEstimator {
         self.integrated_mas = 0;
     }
 
-    pub fn state_of_health(&self) -> StateOfHealth {
+    pub fn state_of_health(&self, config: &PackConfig) -> StateOfHealth {
+        let nominal_mah =
+            config.estimator.capacity_mah as i64 * config.parallel_count.max(1) as i64;
+        let capacity_percent = match self.measured_capacity_mah {
+            Some(measured) if nominal_mah > 0 => PercentMilli::clamped(
+                (measured as i64 * 100_000 / nominal_mah).min(i32::MAX as i64) as i32,
+            ),
+            _ => PercentMilli::FULL,
+        };
         StateOfHealth {
-            capacity_percent: PercentMilli::FULL,
+            capacity_percent,
             internal_resistance: self.internal_resistance,
         }
     }
@@ -131,6 +145,9 @@ impl SocEstimator {
                 self.discharge_throughput_mas =
                     self.discharge_throughput_mas.saturating_add(throughput);
             }
+            self.net_discharge_mas = self
+                .net_discharge_mas
+                .saturating_add(current.raw() as i64 * dt as i64);
             let units_per_percent_milli = config.estimator.capacity_mah as i64
                 * config.parallel_count.max(1) as i64
                 * 3_600_000i64
@@ -168,9 +185,49 @@ impl SocEstimator {
             return;
         }
         let ocv_soc = lookup_ocv(config.chemistry, average);
+        self.update_capacity_measurement(config, ocv_soc);
         let diff = ocv_soc.raw() - self.soc.raw();
         let correction = diff * config.estimator.ocv_correction_percent as i32 / 100;
         self.soc = PercentMilli::clamped(self.soc.raw() + correction);
+    }
+
+    /// Capacity learning: compares the OCV-anchored state of charge at two
+    /// qualified rest periods against the net charge passed between them.
+    /// A measurement is only accepted when the SoC span is at least twenty
+    /// percentage points and the result is physically plausible (30-200% of
+    /// nominal), then low-pass blended to reject outliers.
+    fn update_capacity_measurement(&mut self, config: &PackConfig, ocv_soc: PercentMilli) {
+        let nominal_mah =
+            config.estimator.capacity_mah as i64 * config.parallel_count.max(1) as i64;
+        if let Some((anchor_soc, anchor_net)) = self.capacity_anchor {
+            let delta_soc = ocv_soc.raw() as i64 - anchor_soc.raw() as i64;
+            let delta_q = self.net_discharge_mas - anchor_net;
+            // Discharging raises net while lowering soc: the signs of the
+            // two deltas oppose, and capacity is the positive ratio.
+            if delta_soc.abs() >= 20_000
+                && delta_q.abs() > 0
+                && delta_soc.signum() != delta_q.signum()
+            {
+                let measured_mas = (-delta_q) * 100_000 / delta_soc;
+                let measured_mah = measured_mas.unsigned_abs() as i64 / 3_600_000;
+                let plausible_low = nominal_mah * 30 / 100;
+                let plausible_high = nominal_mah * 200 / 100;
+                if (plausible_low..=plausible_high).contains(&measured_mah) {
+                    let blended = match self.measured_capacity_mah {
+                        Some(previous) => (previous as i64 * 9 + measured_mah) / 10,
+                        None => measured_mah,
+                    };
+                    self.measured_capacity_mah = Some(blended.clamp(0, u32::MAX as i64) as u32);
+                }
+            }
+        }
+        self.capacity_anchor = Some((ocv_soc, self.net_discharge_mas));
+    }
+
+    /// Capacity learned from rest-to-rest measurement, if any qualified
+    /// measurement exists yet.
+    pub fn measured_capacity_mah(&self) -> Option<u32> {
+        self.measured_capacity_mah
     }
 
     fn estimate_resistance(&mut self, frame: &MeasurementFrame, current: MilliAmps) {
