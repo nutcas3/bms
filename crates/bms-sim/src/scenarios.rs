@@ -21,6 +21,9 @@ pub enum Scenario {
     HvilOpen,
     IsolationFault,
     FaultRecovery,
+    Undertemperature,
+    ChargeOverCurrent,
+    PrechargeBackout,
 }
 
 #[derive(Clone, Debug)]
@@ -66,6 +69,9 @@ pub fn scenario_by_name(name: &str) -> Option<Scenario> {
         "hvil" | "hvil-open" => Some(Scenario::HvilOpen),
         "isolation" | "isolation-fault" => Some(Scenario::IsolationFault),
         "recovery" | "fault-recovery" => Some(Scenario::FaultRecovery),
+        "undertemp" | "undertemperature" => Some(Scenario::Undertemperature),
+        "charge-overcurrent" => Some(Scenario::ChargeOverCurrent),
+        "precharge-backout" => Some(Scenario::PrechargeBackout),
         _ => None,
     }
 }
@@ -95,6 +101,13 @@ pub fn run_scenario(
                     200_000
                 } else {
                     15_000
+                }
+            }
+            Scenario::ChargeOverCurrent => {
+                if now > 100 {
+                    -200_000
+                } else {
+                    -10_000
                 }
             }
             _ => 0,
@@ -128,6 +141,10 @@ pub fn run_scenario(
             // protection thresholds of every profile.
             afe.pack.temperature_deci_c = 850;
         }
+        if scenario == Scenario::Undertemperature && now > 100 {
+            // -150 deci-Celsius (-15 C) is below every profile's limit.
+            afe.pack.temperature_deci_c = -150;
+        }
         afe.invalidate_measurements = scenario == Scenario::InvalidMeasurements && now > 100;
         afe.open_wire_cell = if scenario == Scenario::OpenWire && now > 100 {
             Some(1)
@@ -137,7 +154,12 @@ pub fn run_scenario(
         afe.hvil_closed = !(scenario == Scenario::HvilOpen && now > 100);
         afe.isolation_ok = !(scenario == Scenario::IsolationFault && now > 100);
         let frame = afe.frame(current, now);
-        let bms_command = if now == 20 {
+        let bms_command = if scenario == Scenario::PrechargeBackout && now == 60 {
+            // Operator changes their mind in the middle of precharge: the
+            // sequencer must back out cleanly instead of welding itself
+            // into a half-closed configuration.
+            BmsCommand::RequestShutdown
+        } else if now == 20 {
             if scenario == Scenario::ChargeBalancing {
                 BmsCommand::RequestCharge
             } else {
@@ -331,6 +353,50 @@ mod tests {
         assert_eq!(
             last.faults, 0,
             "once the stimulus ends the recoverable fault must clear"
+        );
+    }
+    #[test]
+    fn undertemperature_raises_warning_or_fault() {
+        let rows = run_scenario(
+            profiles::synthetic_test(),
+            Scenario::Undertemperature,
+            150,
+            10,
+        );
+        assert!(rows.iter().any(|row| row.faults != 0));
+    }
+
+    #[test]
+    fn charge_overcurrent_trips_fault() {
+        let rows = run_scenario(
+            profiles::synthetic_test(),
+            Scenario::ChargeOverCurrent,
+            150,
+            10,
+        );
+        assert!(
+            rows.iter().any(|row| row.faults != 0),
+            "-200 A charge must raise a charge overcurrent fault"
+        );
+    }
+
+    #[test]
+    fn precharge_backout_leaves_contactors_open_without_latching() {
+        let rows = run_scenario(
+            profiles::synthetic_test(),
+            Scenario::PrechargeBackout,
+            150,
+            10,
+        );
+        let last = rows.last().unwrap();
+        assert_eq!(
+            last.contactors,
+            (false, false, false),
+            "backing out of precharge must leave all contactors open"
+        );
+        assert_eq!(
+            last.faults, 0,
+            "a clean operator backout must not be treated as a fault"
         );
     }
 }
