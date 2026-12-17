@@ -290,13 +290,41 @@ pub fn power_limits(
                 discharge = discharge * scale / 100;
             }
         }
+        // Cold-temperature derates. Charging lithium cells below freezing
+        // risks plating, so charge current tapers to zero at 0 C starting
+        // from 10 C; discharge tapers to zero at the configured minimum
+        // temperature starting from 0 C. Temperatures are deci-Celsius.
+        if let Some(min_temp) = stats.min_temp {
+            if min_temp.raw() < 100 {
+                let scale = min_temp.raw().max(0) as i64;
+                charge = charge * scale / 100;
+            }
+            if min_temp.raw() < 0 {
+                let floor = config.protection.min_temp.raw() as i64;
+                let span = floor.abs().max(1);
+                let headroom = min_temp.raw() as i64 - floor;
+                let scale = (headroom * 100 / span).clamp(0, 100);
+                discharge = discharge * scale / 100;
+            }
+        }
     }
 
     if soc.raw() >= 98_000 {
         charge = 0;
     }
+    // Low-SoC taper: below 10% the discharge limit falls linearly, reaching
+    // zero at the 2% hard cutoff, so loads see a gradual power reduction
+    // instead of a cliff edge.
     if soc.raw() <= 2_000 {
         discharge = 0;
+    } else if soc.raw() < 10_000 {
+        discharge = discharge * (soc.raw() - 2_000) as i64 / 8_000;
+    }
+    // High-SoC charge taper mirrors the discharge side.
+    if soc.raw() >= 98_000 {
+        charge = 0;
+    } else if soc.raw() > 90_000 {
+        charge = charge * (98_000 - soc.raw()) as i64 / 8_000;
     }
 
     PowerLimits {

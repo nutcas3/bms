@@ -872,3 +872,51 @@ fn dtc_codes_are_stable_and_unique() {
         }
     }
 }
+
+#[test]
+fn cold_temperature_tapers_charge_to_zero_at_freezing() {
+    use bms_hal::DeciCelsius;
+    let config = profiles::synthetic_test();
+    let values = [3_300, 3_300, 3_300, 3_300];
+    let mut f = frame(config.series_count, &values, 0);
+    // 5 C: half of the 10 C taper window, so charge should be halved.
+    f.temperatures.clear();
+    f.temperatures.push(DeciCelsius(50)).ok();
+    let limits = power_limits(&config, &f, PercentMilli::clamped(50_000), None);
+    let full = config.protection.max_charge_current.raw();
+    assert!(
+        limits.charge.raw() <= full / 2 + 1 && limits.charge.raw() >= full / 2 - 1,
+        "at 5 C charge current should taper to half, got {}",
+        limits.charge.raw()
+    );
+    // -5 C: charge must be fully inhibited.
+    f.temperatures.clear();
+    f.temperatures.push(DeciCelsius(-50)).ok();
+    let limits = power_limits(&config, &f, PercentMilli::clamped(50_000), None);
+    assert_eq!(limits.charge.raw(), 0, "no charging below freezing");
+}
+
+#[test]
+fn low_soc_tapers_discharge_before_hard_cutoff() {
+    let config = profiles::synthetic_test();
+    let values = [3_300, 3_300, 3_300, 3_300];
+    let f = frame(config.series_count, &values, 0);
+    let full = power_limits(&config, &f, PercentMilli::clamped(50_000), None)
+        .discharge
+        .raw();
+    let tapered = power_limits(&config, &f, PercentMilli::clamped(6_000), None)
+        .discharge
+        .raw();
+    assert!(
+        tapered < full,
+        "6% SoC must derate discharge below the 50% value"
+    );
+    assert!(
+        tapered > 0,
+        "6% SoC must still allow some discharge before the cutoff"
+    );
+    let cutoff = power_limits(&config, &f, PercentMilli::clamped(1_000), None)
+        .discharge
+        .raw();
+    assert_eq!(cutoff, 0, "below 2% the hard cutoff applies");
+}
