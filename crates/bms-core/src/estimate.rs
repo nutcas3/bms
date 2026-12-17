@@ -83,6 +83,19 @@ impl SocEstimator {
         }
     }
 
+    /// Replaces the state of charge, used when restoring a persisted value
+    /// after boot. Integration restarts from this anchor.
+    pub fn restore_soc(&mut self, soc: PercentMilli) {
+        self.soc = soc;
+        self.integrated_mas = 0;
+    }
+
+    /// Restores persisted lifetime throughput counters (in milliamp-hours).
+    pub fn restore_throughput(&mut self, charge_mah: u64, discharge_mah: u64) {
+        self.charge_throughput_mas = charge_mah.saturating_mul(3_600_000);
+        self.discharge_throughput_mas = discharge_mah.saturating_mul(3_600_000);
+    }
+
     pub fn statistics(&self, config: &PackConfig) -> BatteryStatistics {
         let charge_mah = self.charge_throughput_mas / 3_600_000;
         let discharge_mah = self.discharge_throughput_mas / 3_600_000;

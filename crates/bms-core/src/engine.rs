@@ -37,6 +37,10 @@ pub struct BmsEngine {
     pending_open_since: Option<Milliseconds>,
     command_since: Milliseconds,
     command_initialized: bool,
+    last_persisted_soc: PercentMilli,
+    last_persisted_discharge_mah: u64,
+    last_persisted_latched: FaultSet,
+    persistence_dirty: bool,
 }
 
 impl BmsEngine {
@@ -54,7 +58,51 @@ impl BmsEngine {
             pending_open_since: None,
             command_since: Milliseconds::ZERO,
             command_initialized: false,
+            last_persisted_soc: PercentMilli::clamped(50_000),
+            last_persisted_discharge_mah: 0,
+            last_persisted_latched: FaultSet::NONE,
+            persistence_dirty: false,
         })
+    }
+
+    /// Builds the persistent-state snapshot a host should write to NVM when
+    /// [`EngineOutput::persistence_dirty`] is set.
+    pub fn export_persistent_state(&self, generation: u32) -> bms_hal::PersistentState {
+        let stats = self.estimator.statistics(&self.config);
+        bms_hal::PersistentState {
+            state_of_charge: Some(self.estimator.soc()),
+            accumulated_charge_mah: stats.charge_throughput_mah as i64,
+            accumulated_discharge_mah: stats.discharge_throughput_mah as i64,
+            charge_cycles_milli: stats.cycle_count_milli,
+            fault_generation: generation,
+        }
+    }
+
+    /// Restores a snapshot loaded from NVM after boot. The state of charge is
+    /// only applied when it is plausible; throughput counters always restore.
+    pub fn import_persistent_state(&mut self, state: &bms_hal::PersistentState) {
+        if let Some(soc) = state.state_of_charge {
+            self.estimator.restore_soc(soc);
+            self.last_persisted_soc = soc;
+        }
+        self.estimator.restore_throughput(
+            state.accumulated_charge_mah.max(0) as u64,
+            state.accumulated_discharge_mah.max(0) as u64,
+        );
+        self.last_persisted_discharge_mah = state.accumulated_discharge_mah.max(0) as u64;
+        self.persistence_dirty = false;
+    }
+
+    /// Marks the snapshot as written; the dirty flag is re-evaluated against
+    /// this anchor on subsequent steps.
+    pub fn persistence_written(&mut self) {
+        self.last_persisted_soc = self.estimator.soc();
+        self.last_persisted_discharge_mah = self
+            .estimator
+            .statistics(&self.config)
+            .discharge_throughput_mah;
+        self.last_persisted_latched = self.faults.latched;
+        self.persistence_dirty = false;
     }
 
     pub fn state(&self) -> PackState {
@@ -198,6 +246,23 @@ impl BmsEngine {
             balancing_count: balancing_mask.enabled_count().min(u8::MAX as usize) as u8,
         };
 
+        // Persistence becomes dirty when the state of charge has drifted at
+        // least one percent since the last write, when a meaningful amount of
+        // charge has been throughput, or when a fault latched (freeze-frame
+        // information should be captured).
+        let soc_drift = (soc.raw() - self.last_persisted_soc.raw()).unsigned_abs();
+        let throughput_drift = self
+            .estimator
+            .statistics(&self.config)
+            .discharge_throughput_mah
+            .saturating_sub(self.last_persisted_discharge_mah);
+        if soc_drift >= 1_000
+            || throughput_drift >= self.config.estimator.capacity_mah as u64 / 10
+            || self.faults.latched != self.last_persisted_latched
+        {
+            self.persistence_dirty = true;
+        }
+
         EngineOutput {
             state: self.state,
             active_faults: self.faults.active,
@@ -207,7 +272,7 @@ impl BmsEngine {
             power_limits: limits,
             telemetry,
             charger_command,
-            persistence_dirty: false,
+            persistence_dirty: self.persistence_dirty,
         }
     }
 

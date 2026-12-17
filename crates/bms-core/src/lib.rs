@@ -6,6 +6,7 @@ pub mod contactor;
 pub mod engine;
 pub mod estimate;
 pub mod fault;
+pub mod persist;
 pub mod profiles;
 pub mod state;
 pub mod stats;
