@@ -537,3 +537,35 @@ Before writing the next large batch of code, read in this order:
 | 13 | Item 15 board.rs separation + acquisition wiring | large | pinout confirmation | pending |
 | 14 | Item 17 CI script, memory validation, defmt, probe-rs docs | small | no | pending |
 | 15 | Item 18 final safety review | medium | no | last |
+
+## Datasheet validation log (2026-12-07)
+
+Driver facts validated against public sources (ADI official adBms6830 driver
+as vendored in open firmware projects, PowerStat/LTC6802 Arduino library,
+IvanLi-CN/bq769x0-async-rs). Corrections landed in commits on
+product-development:
+
+- ADBMS6830: 16 channels (groups A-E x3, F x1); signed cell scaling
+  (raw+10000)x150uV; CRC-10 data integrity with embedded command counter
+  (PEC15 still for commands); UV/OV thresholds in CFGB as 12-bit 2.4 mV
+  units above 1.5 V with the 16 discharge bits; corrected command values
+  (RDAUXA/B, WRPWM1/2, PLADC, WRCFGB/RDCFGB, MUTE/UNMUTE, SNAP, SRST).
+- BQ769x0: calibrated cell gain (365 uV/LSB + ADCGAIN trim) with signed
+  ADCOFFSET; BAT pack voltage is full 16-bit at 1.532 mV/LSB nominal.
+- LTC6802: command set, nibble-packed 12-bit cell/temp layout, and 1.5 mV
+  scaling confirmed correct; CFG0 bit layout documented; conversion
+  not-ready 0xFF behavior documented.
+
+Remaining unvalidated details (require datasheet PDF access, which analog.com
+blocked for automated download; TI/ADI paper copies or manual download
+needed):
+
+- LTC6802 RDFLG per-bit UV/OV/open-wire positions (current decode marked
+  as unvalidated in code).
+- ADBMS6830 exact conversion timing per mode and isoSPI wakeup pulse spec.
+- BQ769x0 OV/UV_TRIP register encoding for hardware protection thresholds
+  (the core does software protection, so this is advisory-only hardware
+  redundancy).
+- ADBMS2950 pack-monitor and ADBMS6822 isoSPI-transceiver specifics (no
+  driver code exists for these yet).
+
