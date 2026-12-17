@@ -52,6 +52,9 @@ fn base(
             negative_settle_ms: 20,
             minimum_rise_percent: 90,
             welded_detect_percent: 80,
+            main_overlap_ms: 20,
+            weld_check_ms: 500,
+            feedback_timeout_ms: 50,
         },
         estimator: EstimatorConfig {
             rest_current_threshold: MilliAmps(500),
@@ -89,6 +92,8 @@ pub fn synthetic_test() -> PackConfig {
     let mut config = base(4, 4, Chemistry::Custom, 10_000, 4_200, 2_800);
     config.precharge.negative_settle_ms = 1;
     config.precharge.timeout_ms = 100;
+    config.precharge.main_overlap_ms = 0;
+    config.precharge.weld_check_ms = 20;
     config.protection.fault_trip_ms = 10;
     config.protection.fault_recover_ms = 20;
     config.balancing.min_cell_voltage = MilliVolts(3_200);

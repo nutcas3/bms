@@ -3,7 +3,7 @@ use bms_hal::{MeasurementFrame, MilliAmps, MilliVolts, Milliseconds};
 use crate::config::PackConfig;
 use crate::stats::collect;
 
-pub const FAULT_KIND_COUNT: usize = 15;
+pub const FAULT_KIND_COUNT: usize = 16;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -23,6 +23,7 @@ pub enum FaultKind {
     IsolationFault = 12,
     PrechargeTimeout = 13,
     WeldedContactor = 14,
+    ContactorFault = 15,
 }
 
 impl FaultKind {
@@ -70,6 +71,7 @@ impl FaultSet {
             FaultKind::IsolationFault,
             FaultKind::PrechargeTimeout,
             FaultKind::WeldedContactor,
+            FaultKind::ContactorFault,
         ]
         .into_iter()
         .filter(move |kind| self.contains(*kind))
@@ -100,6 +102,7 @@ pub fn severity(kind: FaultKind) -> FaultSeverity {
         | FaultKind::IsolationFault
         | FaultKind::PrechargeTimeout => FaultSeverity::RecoverableTrip,
         FaultKind::WeldedContactor => FaultSeverity::PermanentLatch,
+        FaultKind::ContactorFault => FaultSeverity::RecoverableTrip,
     }
 }
 
@@ -130,6 +133,8 @@ impl FaultManager {
         config: &PackConfig,
         frame: &MeasurementFrame,
         now: Milliseconds,
+        contactor_command: bms_hal::ContactorCommand,
+        contactor_command_stable: bool,
     ) -> FaultSet {
         let dt = self
             .last_update
@@ -222,6 +227,23 @@ impl FaultManager {
             }
         }
 
+        // Contactor auxiliary feedback is only trusted once the command has
+        // been stable long enough for the physical contacts to actuate.
+        if let Some(feedback) = frame.contactor_feedback
+            && feedback.auxiliary_feedback_valid
+            && contactor_command_stable
+        {
+            let mismatch = feedback.main_positive_closed != contactor_command.main_positive_closed
+                || feedback.negative_closed != contactor_command.negative_closed
+                || feedback.precharge_closed != contactor_command.precharge_closed;
+            if mismatch {
+                present.insert(FaultKind::ContactorFault);
+            }
+            if !contactor_command.main_positive_closed && feedback.main_positive_closed {
+                present.insert(FaultKind::WeldedContactor);
+            }
+        }
+
         self.update_debounced(config, present, dt)
     }
 
@@ -240,6 +262,8 @@ impl FaultManager {
             FaultKind::AfeCommunication,
             FaultKind::HvilOpen,
             FaultKind::IsolationFault,
+            FaultKind::WeldedContactor,
+            FaultKind::ContactorFault,
         ] {
             let index = kind as usize;
             if present.contains(kind) {

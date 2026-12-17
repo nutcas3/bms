@@ -1,7 +1,7 @@
 use bms_core::PackConfig;
 use bms_hal::{
-    CellBalancingMask, CellMeasurement, ContactorCommand, DeciCelsius, MeasurementFrame, MilliAmps,
-    MilliVolts, Milliseconds, PercentMilli,
+    CellBalancingMask, CellMeasurement, ContactorCommand, ContactorFeedback, DeciCelsius,
+    MeasurementFrame, MilliAmps, MilliVolts, Milliseconds, PercentMilli,
 };
 
 use crate::cell::CellModel;
@@ -15,6 +15,10 @@ pub struct VirtualPack {
     pub balancing_mask: CellBalancingMask,
     pub precharge_disabled: bool,
     pub welded_contactor: bool,
+    pub last_command: ContactorCommand,
+    /// When true the auxiliary feedback honestly reports the welded main
+    /// contactor as closed; when false the feedback idealizes the command.
+    pub feedback_follows_weld: bool,
 }
 
 impl VirtualPack {
@@ -37,6 +41,8 @@ impl VirtualPack {
             temperature_deci_c: 250,
             precharge_disabled: false,
             welded_contactor: false,
+            last_command: ContactorCommand::OPEN,
+            feedback_follows_weld: true,
         }
     }
 
@@ -50,6 +56,7 @@ impl VirtualPack {
     }
 
     pub fn step(&mut self, command: ContactorCommand, current_ma: i32, dt_ms: u64) {
+        self.last_command = command;
         for (index, cell) in self.cells.iter_mut().enumerate() {
             cell.step(current_ma, self.balancing_mask.get(index), dt_ms);
         }
@@ -84,6 +91,17 @@ impl VirtualPack {
         frame.pack_voltage = Some(self.pack_voltage(current_ma));
         frame.link_voltage = Some(self.link_voltage);
         frame.current = Some(MilliAmps(current_ma));
+        let main_closed = if self.welded_contactor && self.feedback_follows_weld {
+            true
+        } else {
+            self.last_command.main_positive_closed
+        };
+        frame.contactor_feedback = Some(ContactorFeedback {
+            negative_closed: self.last_command.negative_closed,
+            precharge_closed: self.last_command.precharge_closed,
+            main_positive_closed: main_closed,
+            auxiliary_feedback_valid: true,
+        });
         frame
     }
 }

@@ -34,6 +34,8 @@ pub struct BmsEngine {
     contactor_command: ContactorCommand,
     last_charge_command: bool,
     pending_open_since: Option<Milliseconds>,
+    command_since: Milliseconds,
+    command_initialized: bool,
 }
 
 impl BmsEngine {
@@ -48,6 +50,8 @@ impl BmsEngine {
             contactor_command: ContactorCommand::OPEN,
             last_charge_command: false,
             pending_open_since: None,
+            command_since: Milliseconds::ZERO,
+            command_initialized: false,
         })
     }
 
@@ -69,7 +73,19 @@ impl BmsEngine {
         command: BmsCommand,
         now: Milliseconds,
     ) -> EngineOutput {
-        let _active = self.faults.evaluate(&self.config, frame, now);
+        let command_age = if self.command_initialized {
+            now.raw().saturating_sub(self.command_since.raw())
+        } else {
+            0
+        };
+        let command_stable = command_age >= self.config.precharge.feedback_timeout_ms as u64;
+        let _active = self.faults.evaluate(
+            &self.config,
+            frame,
+            now,
+            self.contactor_command,
+            command_stable,
+        );
         self.estimator.update(&self.config, frame, now);
 
         self.transition_state(command, frame);
@@ -123,6 +139,10 @@ impl BmsEngine {
         let sequence = self
             .sequencer
             .step(&self.config.precharge, frame, now, enable_contactors);
+        if !self.command_initialized || sequence.command != self.contactor_command {
+            self.command_since = now;
+            self.command_initialized = true;
+        }
         self.contactor_command = sequence.command;
 
         if sequence.timed_out {

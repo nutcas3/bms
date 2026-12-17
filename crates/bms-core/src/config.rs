@@ -47,6 +47,15 @@ pub struct PrechargeConfig {
     pub negative_settle_ms: u32,
     pub minimum_rise_percent: u32,
     pub welded_detect_percent: u32,
+    /// Time the precharge contactor remains closed in parallel with the main
+    /// contactor before it is released.
+    pub main_overlap_ms: u32,
+    /// Time after opening before the post-open welded-contactor voltage check
+    /// is evaluated, allowing the DC link to decay.
+    pub weld_check_ms: u32,
+    /// Minimum command age before contactor auxiliary feedback is compared,
+    /// covering the physical actuation time of the contactors.
+    pub feedback_timeout_ms: u32,
 }
 
 #[derive(Clone, Debug)]

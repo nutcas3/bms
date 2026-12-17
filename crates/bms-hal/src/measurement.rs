@@ -1,5 +1,6 @@
 use heapless::Vec;
 
+use crate::traits::ContactorFeedback;
 use crate::units::{DeciCelsius, MilliAmps, MilliVolts, Milliseconds};
 
 pub const MAX_CELLS: usize = 192;
@@ -51,6 +52,7 @@ pub struct MeasurementFrame {
     pub afe_ok: bool,
     pub hvil_closed: bool,
     pub isolation_ok: bool,
+    pub contactor_feedback: Option<ContactorFeedback>,
 }
 
 impl Default for MeasurementFrame {
@@ -66,6 +68,7 @@ impl Default for MeasurementFrame {
             afe_ok: false,
             hvil_closed: false,
             isolation_ok: false,
+            contactor_feedback: None,
         }
     }
 }
