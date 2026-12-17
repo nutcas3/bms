@@ -3,7 +3,7 @@ use bms_hal::{
     PercentMilli,
 };
 
-use crate::balance::plan_balancing;
+use crate::balance::BalancingController;
 use crate::config::{ConfigError, PackConfig};
 use crate::contactor::PrechargeSequencer;
 use crate::estimate::{PowerLimits, SocEstimator, power_limits};
@@ -31,6 +31,7 @@ pub struct BmsEngine {
     faults: FaultManager,
     sequencer: PrechargeSequencer,
     estimator: SocEstimator,
+    balancing: BalancingController,
     contactor_command: ContactorCommand,
     last_charge_command: bool,
     pending_open_since: Option<Milliseconds>,
@@ -47,6 +48,7 @@ impl BmsEngine {
             faults: FaultManager::default(),
             sequencer: PrechargeSequencer::default(),
             estimator: SocEstimator::new(PercentMilli::clamped(50_000)),
+            balancing: BalancingController::new(),
             contactor_command: ContactorCommand::OPEN,
             last_charge_command: false,
             pending_open_since: None,
@@ -176,7 +178,9 @@ impl BmsEngine {
         }
         let mut all_faults = self.faults.active;
         all_faults.0 |= self.faults.latched.0;
-        let balancing_mask = plan_balancing(&self.config, frame, all_faults, self.state);
+        let balancing_mask =
+            self.balancing
+                .update(&self.config, frame, all_faults, self.state, now);
         let stats = collect(frame).unwrap_or_default();
         let charger_enabled =
             self.state == PackState::Charging && self.faults.blocking_faults().is_empty();

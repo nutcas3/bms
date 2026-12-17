@@ -157,3 +157,8 @@ impl PackConfig {
         Ok(())
     }
 }
+
+/// Halves a millivolt quantity, used for balancing hysteresis exit thresholds.
+pub const fn mv_half(value: MilliVolts) -> MilliVolts {
+    MilliVolts(value.raw() / 2)
+}
