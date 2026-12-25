@@ -43,14 +43,22 @@ pub const CFG0_CDC_MASK: u8 = 0x07;
 /// the safe default because an active pull-down would back-feed the
 /// measurement network. The comparator duty cycle is set to the fastest
 /// continuous mode so the hardware UV/OV flags track reality closely.
-pub fn encode_config(discharge_bits: u16) -> [u8; 6] {
+///
+/// Layout validated against datasheet Table 10: CFGR1 carries DCC1-8,
+/// CFGR2 carries DCC9-12 in the low nibble with the MC1I-MC4I interrupt
+/// mask bits in the high nibble (zero = interrupts enabled, the correct
+/// default for a monitored pack), CFGR3 carries MC5I-MC12I, and CFGR4/5
+/// are the VUV/VOV comparison bytes. Writing zero VUV/VOV would make the
+/// hardware flags meaningless (OV permanently set), so both thresholds are
+/// encoded from millivolt inputs.
+pub fn encode_config(discharge_bits: u16, uv_mv: u16, ov_mv: u16) -> [u8; 6] {
     [
         CFG0_GPIO1 | CFG0_GPIO2 | 0x01,
         (discharge_bits & 0xff) as u8,
         ((discharge_bits >> 8) & 0x0f) as u8,
         0,
-        0,
-        0,
+        encode_threshold_24mv(uv_mv),
+        encode_threshold_24mv(ov_mv),
     ]
 }
 
@@ -125,28 +133,79 @@ pub struct CellFlags {
 
 /// Decodes the RDFLG flag register into per-cell bit sets.
 ///
-/// NOTE: the exact bit assignment must be validated against the datasheet
-/// before hardware use; this layout follows the family convention of one
-/// flag bit per cell, low cell first.
+/// Validated against the LTC6802 datasheet Table 12: the three flag bytes
+/// carry interleaved OV/UV pairs per cell, low cell first. FLGR0 covers
+/// cells 1-4 with bit0 = C1UV, bit1 = C1OV, bit2 = C2UV, bit3 = C2OV and so
+/// on, so cell x (1-based) has its UV flag at bit (x-1)*2 and its OV flag at
+/// bit (x-1)*2+1 of the 24-bit little-endian word.
 pub fn decode_flags(data: &[u8]) -> CellFlags {
     let mut flags = CellFlags::default();
     if data.len() < FLAG_REGISTER_BYTES {
         return flags;
     }
     let word = data[0] as u32 | ((data[1] as u32) << 8) | ((data[2] as u32) << 16);
-    flags.undervoltage = (word & 0x0fff) as u16;
-    flags.overvoltage = ((word >> 12) & 0x0fff) as u16;
+    let mut uv = 0u16;
+    let mut ov = 0u16;
+    for cell in 0..CELLS_PER_BOARD {
+        if word & (1 << (cell * 2)) != 0 {
+            uv |= 1 << cell;
+        }
+        if word & (1 << (cell * 2 + 1)) != 0 {
+            ov |= 1 << cell;
+        }
+    }
+    flags.undervoltage = uv;
+    flags.overvoltage = ov;
     flags
+}
+
+/// CRC-8 with polynomial x8 + x2 + x + 1 (0x07), MSB first — the packet
+/// error code the LTC6802 appends to every register-group read, validated
+/// against the datasheet PEC section. Identical to SMBus CRC-8.
+pub fn pec8(data: &[u8]) -> u8 {
+    let mut crc = 0u8;
+    for &byte in data {
+        crc ^= byte;
+        for _ in 0..8 {
+            crc = if crc & 0x80 != 0 {
+                (crc << 1) ^ 0x07
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+/// Encodes a UV/OV comparison value: the datasheet specifies the comparison
+/// voltage as VxV * 16 * 1.5 mV = VxV * 24 mV. Values that do not land
+/// exactly on a step are rounded toward the safer direction by the caller's
+/// choice of input; the conversion here rounds to nearest.
+pub fn encode_threshold_24mv(mv: u16) -> u8 {
+    ((mv as u32 + 12) / 24).min(255) as u8
 }
 
 pub struct Ltc6802<SPI> {
     spi: SPI,
     pub address: u8,
+    pub uv_mv: u16,
+    pub ov_mv: u16,
 }
 
 impl<SPI> Ltc6802<SPI> {
     pub fn new(spi: SPI, address: u8) -> Self {
-        Self { spi, address }
+        Self {
+            spi,
+            address,
+            uv_mv: 3_000,
+            ov_mv: 4_200,
+        }
+    }
+
+    pub fn with_thresholds(mut self, uv_mv: u16, ov_mv: u16) -> Self {
+        self.uv_mv = uv_mv;
+        self.ov_mv = ov_mv;
+        self
     }
 
     pub fn release(self) -> SPI {
@@ -164,7 +223,7 @@ where
     }
 
     pub fn write_config(&mut self, discharge_bits: u16) -> Result<(), SPI::Error> {
-        let config = encode_config(discharge_bits);
+        let config = encode_config(discharge_bits, self.uv_mv, self.ov_mv);
         let mut frame = [0u8; 8];
         frame[0] = self.address;
         frame[1] = WRCFG;
@@ -172,10 +231,11 @@ where
         self.spi.write(&frame)
     }
 
-    /// Reads the cell registers. Note the documented device behavior that a
-    /// first byte of 0xFF indicates the conversion results are not ready
-    /// yet; callers polling right after starting a conversion should retry
-    /// in that case rather than treating the data as valid.
+    /// Reads the cell registers. The datasheet documents that cells read as
+    /// 0xFFF while an A/D conversion is in progress; callers polling right
+    /// after starting a conversion should treat all-0xFFF readings as
+    /// not-ready rather than valid data (0xFFF would otherwise decode as a
+    /// physically impossible ~6.1 V cell).
     pub fn read_cell_voltages(&mut self) -> Result<[MilliVolts; CELLS_PER_BOARD], SPI::Error> {
         let command = [self.address, RDCV];
         let mut data = [0u8; CELL_REGISTER_BYTES];
@@ -247,9 +307,31 @@ mod tests {
     #[test]
     fn config_places_discharge_bits_in_cfgr1_and_cfgr2() {
         assert_eq!(
-            encode_config(0x0123),
-            [CFG0_GPIO1 | CFG0_GPIO2 | 0x01, 0x23, 0x01, 0, 0, 0]
+            encode_config(0x0123, 3_000, 4_200),
+            [
+                CFG0_GPIO1 | CFG0_GPIO2 | 0x01,
+                0x23,
+                0x01,
+                0,
+                encode_threshold_24mv(3_000),
+                encode_threshold_24mv(4_200)
+            ]
         );
+    }
+
+    #[test]
+    fn threshold_encoding_uses_24mv_steps() {
+        // Datasheet: comparison voltage = VxV * 16 * 1.5 mV = 24 mV per count.
+        assert_eq!(encode_threshold_24mv(3_000), 125);
+        assert_eq!(encode_threshold_24mv(4_200), 175);
+        assert_eq!(encode_threshold_24mv(0), 0);
+    }
+
+    #[test]
+    fn pec8_matches_smbus_crc_vector() {
+        // CRC-8/SMBUS of "123456789" is 0xF4; the LTC6802 PEC uses the same
+        // polynomial per the datasheet.
+        assert_eq!(pec8(b"123456789"), 0xf4);
     }
 
     #[test]
@@ -333,12 +415,22 @@ mod tests {
 
     #[test]
     fn decodes_flag_register_into_uv_ov_bitsets() {
-        // UV bits in the low 12 bits, OV in the next 12; bit 12 of the word
-        // (OV for cell 0) sits in bit 4 of byte 1.
-        let data = [0x01, 0x10, 0x00];
+        // Datasheet Table 12: interleaved pairs, bit0 = C1UV, bit1 = C1OV.
+        let data = [0x03, 0x00, 0x00];
         let flags = decode_flags(&data);
-        assert_eq!(flags.undervoltage & 1, 1);
-        assert_eq!(flags.overvoltage & 1, 1, "bit 12 of the word is OV cell 0");
+        assert_eq!(flags.undervoltage & 1, 1, "bit 0 is C1UV");
+        assert_eq!(flags.overvoltage & 1, 1, "bit 1 is C1OV");
+        // Cell 4 (index 3): UV at bit 6, OV at bit 7 of byte 0.
+        let flags = decode_flags(&[0xc0, 0x00, 0x00]);
+        assert_eq!(flags.undervoltage, 1 << 3);
+        assert_eq!(flags.overvoltage, 1 << 3);
+        // Cell 5 (index 4): UV at bit 8 = bit 0 of byte 1.
+        let flags = decode_flags(&[0x00, 0x01, 0x00]);
+        assert_eq!(flags.undervoltage, 1 << 4);
+        assert_eq!(flags.overvoltage, 0);
+        // Cell 12 (index 11): OV at bit 23 = bit 7 of byte 2.
+        let flags = decode_flags(&[0x00, 0x00, 0x80]);
+        assert_eq!(flags.overvoltage, 1 << 11);
         assert_eq!(decode_flags(&[0, 0]), CellFlags::default());
     }
 }

@@ -11,6 +11,11 @@ pub const CELLBAL2: u8 = 0x02;
 pub const CELLBAL3: u8 = 0x03;
 pub const SYS_CTRL1: u8 = 0x04;
 pub const SYS_CTRL2: u8 = 0x05;
+pub const PROTECT1: u8 = 0x06;
+pub const PROTECT2: u8 = 0x07;
+pub const PROTECT3: u8 = 0x08;
+pub const OV_TRIP: u8 = 0x09;
+pub const UV_TRIP: u8 = 0x0a;
 pub const CC_CFG: u8 = 0x0b;
 pub const VC1_HI: u8 = 0x0c;
 pub const BAT_HI: u8 = 0x2a;
@@ -175,6 +180,24 @@ pub fn balancing_mask_bits(mask: &CellBalancingMask) -> u16 {
     bits
 }
 
+/// Encodes the OV_TRIP register value for a target overvoltage threshold.
+/// Validated against the datasheet-derived reference implementation: the
+/// full 14-bit trip count is (V_trip - ADCOFFSET) * 1000 / ADCGAIN (gain in
+/// microvolts per LSB), and the register stores the middle 8 bits
+/// `(full >> 4) & 0xFF` because the top two bits are hardwired to `10` and
+/// the bottom four to `1000` for OV.
+pub fn encode_ov_trip(ov_mv: u16, gain_uv_per_lsb: u32, offset_mv: i16) -> u8 {
+    let full = ((ov_mv as i32 - offset_mv as i32) * 1000 / gain_uv_per_lsb as i32).max(0) as u16;
+    ((full >> 4) & 0xff) as u8
+}
+
+/// Encodes the UV_TRIP register value. Same scaling as OV but the hardwired
+/// bits differ (`01` top, `0000` bottom), which the middle-8 extraction
+/// handles identically.
+pub fn encode_uv_trip(uv_mv: u16, gain_uv_per_lsb: u32, offset_mv: i16) -> u8 {
+    encode_ov_trip(uv_mv, gain_uv_per_lsb, offset_mv)
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ConfigError {
     InvalidCellCount,
@@ -310,6 +333,22 @@ where
         Ok((decode_adc_gain_uv_per_lsb(gain1, gain2), offset))
     }
 
+    /// Programs the hardware OV/UV comparators. These are advisory
+    /// redundancy only — the BMS core performs authoritative software
+    /// protection — but a correctly programmed hardware comparator catches
+    /// faults even if the host processor stalls.
+    pub fn write_trip_thresholds(&mut self, uv_mv: u16, ov_mv: u16) -> Result<(), I2C::Error> {
+        let (gain, offset) = self.read_adc_calibration()?;
+        self.i2c.write(
+            self.address,
+            &[OV_TRIP, encode_ov_trip(ov_mv, gain, offset)],
+        )?;
+        self.i2c.write(
+            self.address,
+            &[UV_TRIP, encode_uv_trip(uv_mv, gain, offset)],
+        )
+    }
+
     /// Reads one cell channel using the device calibration.
     pub fn read_cell_calibrated(
         &mut self,
@@ -432,6 +471,20 @@ mod tests {
     fn decodes_signed_coulomb_count() {
         assert_eq!(decode_cc_count(0xff, 0xfe), -2);
         assert_eq!(decode_cc_count(0x00, 0x64), 100);
+    }
+
+    #[test]
+    fn trip_encoding_extracts_middle_eight_bits() {
+        // Nominal gain 365 uV/LSB, zero offset, 4200 mV OV:
+        // full = 4200 * 1000 / 365 = 11506; (11506 >> 4) & 0xFF = 719 & 0xFF = 207.
+        assert_eq!(encode_ov_trip(4_200, 365, 0), (11506u16 >> 4) as u8 & 0xff);
+        // UV 3000 mV: full = 8219; (8219 >> 4) & 0xFF = 513 & 0xFF = 1.
+        assert_eq!(encode_uv_trip(3_000, 365, 0), (8219u16 >> 4) as u8 & 0xff);
+        // Offset subtracts before scaling.
+        assert_ne!(
+            encode_ov_trip(4_200, 365, 50),
+            encode_ov_trip(4_200, 365, 0)
+        );
     }
 
     #[test]

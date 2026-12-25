@@ -53,9 +53,13 @@ pub const WRPWMB_LTC: [u8; 2] = [0x00, 0x23];
 pub const RDPWMB_LTC: [u8; 2] = [0x00, 0x24];
 pub const PLADC_LTC: [u8; 2] = [0x07, 0x14];
 
-/// Builds an ADCV conversion command. Validated against the ADI reference:
-/// byte0 = 0x02 + rd, byte1 = 0x60 + (cont << 7) + (dcp << 4) + (rstf << 2)
-/// + owcs. The common single-shot, discharge-off conversion is [0x02, 0x60].
+/// Builds an ADCV conversion command. Validated against datasheet Table 18:
+/// the 11-bit command code is `0 1 RD CONT 1 1 DCP 0 RSTF OW[1] OW[0]`,
+/// which assembles to byte0 = 0x02 + rd and byte1 = 0x60 + (cont << 7) +
+/// (dcp << 4) + (rstf << 2) + owcs. The common single-shot, discharge-off
+/// conversion is [0x02, 0x60]. Note the datasheet behavior that DCP = 0 with
+/// CONT = 0 or RD = 1 interrupts PWM discharge for the measurement duration,
+/// which is the accurate-measurement default used here.
 pub const fn adcv(rd: bool, continuous: bool, discharge_permitted: bool, owcs: u8) -> [u8; 2] {
     [
         0x02 + rd as u8,
@@ -65,13 +69,26 @@ pub const fn adcv(rd: bool, continuous: bool, discharge_permitted: bool, owcs: u
 
 pub const ADCV: [u8; 2] = adcv(false, false, false, 0);
 
-/// Time the isoSPI/daisy chain requires to wake from idle before commands are
-/// accepted. The datasheet value depends on the isoSPI link state; this
-/// conservative constant covers the worst-case core wake time of the family.
-pub const WAKEUP_READY_US: u32 = 300;
-/// Typical total conversion time for the cell channels in the normal
-/// (non-fast) ADC mode of the family. Poll with PLADC in production firmware.
-pub const ADC_CONVERSION_TIME_US: u32 = 2_000;
+/// Worst-case wake time validated against the ADBMS6830B datasheet: when the
+/// core is in the sleep state, the IC transitions to ready within tWAKE
+/// (500 us max, regulator start-up). From the standby state the transition
+/// takes only tREADY (10 us). The constant uses the worst case; the wakeup
+/// signal itself is a CSB low-high pulse per device in the chain, and the
+/// wait after it must stay below tIDLE (4.3 ms minimum) so the chain does
+/// not fall back to idle before the first command.
+pub const WAKEUP_READY_US: u32 = 500;
+/// Maximum idle timeout (min 4.3 ms): if no wakeup activity happens within
+/// this window the isoSPI ports power down again.
+pub const IDLE_TIMEOUT_US: u32 = 4_300;
+/// Single-shot C-ADC conversion time budget validated against the datasheet:
+/// the C-ADC update rate is 1 kHz (0.9-1.1), so one conversion takes at most
+/// ~1.1 ms; starting from the standby state adds tREFUP (4.4 ms max). The
+/// constant covers the worst-case standby-start single shot. Poll with
+/// PLCADC/PLADC in production firmware instead of relying on fixed delays.
+pub const ADC_CONVERSION_TIME_US: u32 = 5_500;
+/// Redundant single-shot comparison (ADCV with RD = 1) time: the datasheet
+/// specifies 8 ms because the S-ADCs update at a 125 Hz nominal rate.
+pub const REDUNDANT_CONVERSION_TIME_US: u32 = 8_000;
 
 /// Register family of the monitor. The ADBMS6830 reorganized the register
 /// map relative to the legacy LTC681x series: thresholds and discharge bits
