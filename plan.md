@@ -569,10 +569,22 @@ Validation completed 2026-12-25 against the local datasheet PDFs in docs/:
   scaling; write_trip_thresholds programs the hardware comparators as
   redundancy to software protection.
 
+Validation completed 2026-12-25 (second pass) against docs/adbms2950b.pdf
+and docs/adbms6821-adbms6822.pdf:
+
+- New bms-afe-adbms2950 pack-monitor driver: redundant 24-bit shunt
+  current channels (1 uV/LSB, I2 inverted), redundant 16-bit battery
+  voltage channels (100 uV VB1, -85 uV VB2), accumulator averaging, ADI1
+  conversion commands bit-compatible with ADBMS6830 ADCV for mixed-chain
+  broadcast, same PEC15/PEC10 integrity reused from the shared codec.
+- isoSPI wakeup sequence validated: CS low-high pulse per chained device,
+  500 us dwell bounded by tIDLE 4.3 ms, documented as shared constants.
+
 Still open:
 
-- ADBMS2950 pack-monitor and ADBMS6822 isoSPI-transceiver specifics (no
-  driver code exists for these yet; datasheets not yet acquired).
+- ADBMS2950 extended surface: V1-V10 voltage inputs, overcurrent comparators,
+  GPIO/NTC channels, CFGA/CFGB field-level encoding (currently raw register
+  access; board integration defines configuration).
 - LTC6803 family (docs/680313fa.pdf, docs/680324fa.pdf) is a different
   monitor generation with no driver crate; add only if hardware requires.
 - TI BQ769x0 datasheet itself was not among the local PDFs; the encoding
