@@ -556,16 +556,26 @@ product-development:
   scaling confirmed correct; CFG0 bit layout documented; conversion
   not-ready 0xFF behavior documented.
 
-Remaining unvalidated details (require datasheet PDF access, which analog.com
-blocked for automated download; TI/ADI paper copies or manual download
-needed):
+Validation completed 2026-12-25 against the local datasheet PDFs in docs/:
 
-- LTC6802 RDFLG per-bit UV/OV/open-wire positions (current decode marked
-  as unvalidated in code).
-- ADBMS6830 exact conversion timing per mode and isoSPI wakeup pulse spec.
-- BQ769x0 OV/UV_TRIP register encoding for hardware protection thresholds
-  (the core does software protection, so this is advisory-only hardware
-  redundancy).
+- LTC6802 RDFLG layout corrected: interleaved CxOV/CxUV bit pairs per
+  datasheet Table 12. PEC (CRC-8/0x07) verification support and VUV/VOV
+  24 mV-per-count encoding implemented.
+- ADBMS6830 conversion timing validated: C-ADC single shot ~1.1 ms plus
+  4.4 ms max tREFUP, redundant comparison 8 ms; wake timing corrected to
+  tWAKE 500 us worst case with per-device CSB wakeup pulses and the 4.3 ms
+  idle-timeout constraint.
+- BQ769x0 OV/UV_TRIP middle-8-bit encoding implemented with calibrated
+  scaling; write_trip_thresholds programs the hardware comparators as
+  redundancy to software protection.
+
+Still open:
+
 - ADBMS2950 pack-monitor and ADBMS6822 isoSPI-transceiver specifics (no
-  driver code exists for these yet).
+  driver code exists for these yet; datasheets not yet acquired).
+- LTC6803 family (docs/680313fa.pdf, docs/680324fa.pdf) is a different
+  monitor generation with no driver crate; add only if hardware requires.
+- TI BQ769x0 datasheet itself was not among the local PDFs; the encoding
+  implemented here is validated against the datasheet-derived reference
+  implementation rather than the TI document directly.
 
