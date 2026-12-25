@@ -80,6 +80,16 @@ pub const WAKEUP_READY_US: u32 = 500;
 /// Maximum idle timeout (min 4.3 ms): if no wakeup activity happens within
 /// this window the isoSPI ports power down again.
 pub const IDLE_TIMEOUT_US: u32 = 4_300;
+/// Wakeup pulse dwell validated against the ADBMS6821/ADBMS6822 transceiver
+/// datasheet: taking CS low and back high generates a long isoSPI pulse
+/// that wakes one device position down the chain. Each device in a daisy
+/// chain needs its own pulse iteration — the datasheet pseudocode loops
+/// `repeat(NUMDEV) { CSB low; CSB high; wait(500us) }`. The wait must stay
+/// below tIDLE so woken devices do not fall back to idle before the first
+/// command. Firmware generates the pulses with plain chip-select
+/// manipulation before the first SPI transaction after a silent period.
+pub const WAKEUP_PULSE_WAIT_US: u32 = 500;
+
 /// Single-shot C-ADC conversion time budget validated against the datasheet:
 /// the C-ADC update rate is 1 kHz (0.9-1.1), so one conversion takes at most
 /// ~1.1 ms; starting from the standby state adds tREFUP (4.4 ms max). The

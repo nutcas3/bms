@@ -16,6 +16,7 @@ members = [
     "crates/bms-sim",
     "drivers/bms-afe-ltc6802",
     "drivers/bms-afe-adbms68xx",
+    "drivers/bms-afe-adbms2950",
     "drivers/bms-afe-bq769x0",
     "firmware/stm32g474",
 ]

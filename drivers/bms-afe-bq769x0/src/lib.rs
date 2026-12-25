@@ -477,9 +477,12 @@ mod tests {
     fn trip_encoding_extracts_middle_eight_bits() {
         // Nominal gain 365 uV/LSB, zero offset, 4200 mV OV:
         // full = 4200 * 1000 / 365 = 11506; (11506 >> 4) & 0xFF = 719 & 0xFF = 207.
-        assert_eq!(encode_ov_trip(4_200, 365, 0), (11506u16 >> 4) as u8 & 0xff);
+        assert_eq!(
+            encode_ov_trip(4_200, 365, 0),
+            ((11506u16 >> 4) & 0xff) as u8
+        );
         // UV 3000 mV: full = 8219; (8219 >> 4) & 0xFF = 513 & 0xFF = 1.
-        assert_eq!(encode_uv_trip(3_000, 365, 0), (8219u16 >> 4) as u8 & 0xff);
+        assert_eq!(encode_uv_trip(3_000, 365, 0), ((8219u16 >> 4) & 0xff) as u8);
         // Offset subtracts before scaling.
         assert_ne!(
             encode_ov_trip(4_200, 365, 50),

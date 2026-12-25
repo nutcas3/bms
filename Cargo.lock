@@ -87,6 +87,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bms-afe-adbms2950"
+version = "0.1.0"
+dependencies = [
+ "bms-afe-adbms68xx",
+ "bms-hal",
+ "embedded-hal 1.0.0",
+]
+
+[[package]]
 name = "bms-afe-adbms68xx"
 version = "0.1.0"
 dependencies = [
