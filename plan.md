@@ -235,42 +235,121 @@ Completed: `bms diag` prints freeze frames oldest-first in engineering units,
 descriptions. `describe(kind)` in `diagnostics.rs`. Golden-output formatting
 test + CLI smoke test present.
 
-#### 11b — DTC broadcast integration `[ ] not started` — small, pure software
+#### 11b — DTC broadcast integration `[ ] not started` — half session, pure software
 
 **Goal**: newest unresolved DTC is broadcast on CAN so a vehicle-level
 diagnostic master can see faults without polling.
 
-**File targets**: `crates/bms-core/src/telemetry.rs`,
-`crates/bms-core/src/engine.rs`, `crates/bms-core/src/diagnostics.rs`.
+**File targets** (in edit order):
+1. `crates/bms-core/src/telemetry.rs` — frame encoder + scheduler
+2. `crates/bms-core/src/config.rs` — CAN id configuration
+3. `crates/bms-core/src/engine.rs` — emission logic
+4. `crates/bms-core/src/tests.rs` — unit tests
+5. `firmware/stm32g474/src/main.rs` — can_tx_task transmission
+6. `crates/bms-sim/src/scenarios.rs` + `src/main.rs` — verbose CLI output
 
-**Steps**:
+**Phase 1 — frame encoder** (telemetry.rs, insert after `encode_slow_frame`):
 
-1. Add `pub fn encode_dtc_frame(code: u16, occurrence: u16, status: u8) -> [u8; 8]`
-   in telemetry.rs. Layout: bytes 0-1 DTC code LE, bytes 2-3 occurrence
-   count LE, byte 4 status bitmask (bit0=active, bit1=latched,
-   bit2=healed), bytes 5-7 reserved zero.
-2. Extend `FrameSchedule` with `pub dtc: bool`; `FrameScheduler::update()`
-   raises it once per slow period when the log is non-empty. Add
-   `dtc_pending: bool` input or a `set_dtc_pending()` setter on the scheduler
-   so the engine controls it.
-3. In `BmsEngine::tick`, when `schedule.dtc` is set and the diagnostic log
-   has entries, emit the newest entry's `(code, occurrence, status)` in
-   `EngineOutput` — add `pub newest_dtc: Option<(u16, u16, u8)>`.
-4. Firmware `can_tx_task` (cfg-gated embedded section): transmit
-   `encode_dtc_frame` on `dtc_id` (add to `TelemetryConfig`: `dtc_id: u32`
-   defaulting to `base_can_id + 0x40`).
-5. Sim CLI: when `--verbose`, print emitted DTC frames.
+Exact byte layout (little-endian, matching fast/slow frame convention):
 
-**Tests**:
-- `encode_dtc_frame_layout` — byte-exact encoding test
-- `scheduler_raises_dtc_once_per_slow_period` — timing behavior
-- `engine_broadcasts_newest_dtc_after_latch` — welded scenario emits 0x0F
-- `engine_omits_dtc_when_log_empty`
+| Byte | Content |
+|---|---|
+| 0 | DTC code low byte |
+| 1 | DTC code high byte |
+| 2 | occurrence count low byte |
+| 3 | occurrence count high byte |
+| 4 | status bitmask: bit0 = active, bit1 = latched, bit2 = healed |
+| 5-7 | zero (reserved — keeps the failure-type byte free for future UDS) |
 
-**Acceptance**: `--scenario welded --verbose` shows a DTC frame with code
-0x000F within the first slow period after latch.
+```rust
+pub fn encode_dtc_frame(code: u16, occurrence: u16, status: u8) -> [u8; 8] {
+    [
+        (code & 0xff) as u8,
+        (code >> 8) as u8,
+        (occurrence & 0xff) as u8,
+        (occurrence >> 8) as u8,
+        status,
+        0,
+        0,
+        0,
+    ]
+}
+```
 
-**Effort**: ~half a session. No hardware needed.
+Status bit constants (place next to the encoder):
+`pub const DTC_STATUS_ACTIVE: u8 = 0x01; pub const DTC_STATUS_LATCHED: u8 = 0x02; pub const DTC_STATUS_HEALED: u8 = 0x04;`
+
+Micro-verification: `cargo test -p bms-core` after adding
+`encode_dtc_frame_layout` test — exact vector: code `0x0F` (welded),
+occurrence `3`, status `0x03` → `[0x0F, 0x00, 0x03, 0x00, 0x03, 0, 0, 0]`.
+
+**Phase 2 — scheduler integration** (telemetry.rs):
+
+1. Extend `FrameSchedule` struct with `pub dtc: bool` (field order: after
+   `charger`). It derives Default/PartialEq already — no manual impl needed.
+2. Extend `FrameScheduler` with `dtc_pending: bool` field (init false) and:
+   ```rust
+   pub fn set_dtc_pending(&mut self, pending: bool);
+   pub fn dtc_pending(&self) -> bool;
+   ```
+3. In `update()`: when a slow frame becomes due AND `dtc_pending` is set,
+   raise `schedule.dtc = true` for exactly that tick, then clear the
+   internal pending flag (edge, not level — one broadcast per event; the
+   engine re-raises if a new DTC arrives).
+
+Test vectors (tests.rs):
+- `scheduler_raises_dtc_once_per_slow_period`: pending set at t=0,
+  slow period 1000 ms → `dtc` true at the first slow boundary, false on
+  all subsequent ticks without re-set.
+- `scheduler_no_dtc_when_log_empty`: never set pending → `dtc` never true.
+
+**Phase 3 — configuration** (config.rs, `TelemetryConfig`):
+
+Add `pub dtc_id: u32` — default derivation `base_can_id + 0x40` in the
+`Default` impl (check how fast/slow ids are derived today and follow the
+same pattern exactly). Validation: none needed beyond existing u32 range.
+
+**Phase 4 — engine emission** (engine.rs):
+
+1. Add to `EngineOutput` (near `frame_schedule`): `pub newest_dtc:
+   Option<(u16, u16, u8)>` — `(code, occurrence, status)`.
+2. In the fault-latch path (where freeze frames are captured, around
+   engine.rs:270 where `dtc_code(kind)` is already used): call
+   `self.frame_scheduler.set_dtc_pending(true)` — check whether the
+   scheduler lives in the engine or is reconstructed per tick; if external,
+   instead expose `engine.dtc_broadcast_pending()` and let the caller set it.
+   **Decide at implementation time by reading how `FrameScheduler` is
+   currently owned; prefer engine-owned scheduler.**
+3. At tick end, when `schedule.dtc` is raised: populate `newest_dtc` from
+   the diagnostic log's newest entry — code from `dtc_code(kind)`,
+   occurrence from the log counter, status `ACTIVE|LATCHED` when the fault
+   is still active/latched, `HEALED` bit additionally when it has cleared.
+
+Test vectors:
+- `engine_broadcasts_newest_dtc_after_latch`: welded scenario → output
+  carries `Some((0x000F, 1, 0x03))` within one slow period of the latch.
+- `engine_omits_dtc_when_log_empty`: normal discharge → `newest_dtc` is
+  always `None`.
+- `engine_marks_healed_after_recovery`: fault-recovery scenario → after
+  recovery the broadcast status includes bit2.
+
+**Phase 5 — firmware transmission** (main.rs cfg-gated embedded section):
+
+In `can_tx_task`, in the same match/if-chain that handles fast/slow/cell/
+charger frames: when `output.newest_dtc` is `Some`, transmit
+`encode_dtc_frame(..)` on `config.telemetry.dtc_id`. Follow the exact
+pattern of the existing slow-frame transmission.
+
+Verification: `cargo check -p bms-firmware-stm32g474 --target thumbv7em-none-eabihf`.
+
+**Phase 6 — CLI visibility** (sim + main.rs):
+
+When `--verbose` is passed, after each tick print `DTC 0x{:04X} occ={}
+status=0x{:02X}` when the output carries one. Manual acceptance run:
+`cargo run -- run --scenario welded --verbose | grep DTC` shows
+`DTC 0x000F occ=1` within the first slow period after the weld is detected.
+
+**Final gate**: `./scripts/verify.sh` green, one commit.
 
 ---
 
@@ -278,187 +357,505 @@ diagnostic master can see faults without polling.
 
 Datasheet validation is complete (docs/LTC6802-1.pdf, LTC6802-2.pdf):
 command set, packing, scaling, interleaved flag bits, CFG0, PEC, VUV/VOV
-encoding all confirmed correct. Remaining work is pure software against the
-validated constants.
+encoding all confirmed correct. Existing validated inventory for reference
+while implementing: `WRCFG=0x01 RDCFG=0x02 RDCV=0x04 RDFLG=0x06 RDTMP=0x08
+STCVAD=0x10 STCVDC=0x60 STOWAD=0x20 STTMPAD=0x30`,
+`addressed_command(address, command)` constructor, `encode_config`,
+`decode_cell_voltages`, `decode_temperatures`, `decode_flags` (interleaved
+pairs), `pec8`, `encode_threshold_24mv`, `CELL_CONVERSION_TIME_US=26_000`,
+the `Ltc6802<SPI>` blocking adapter. Remaining work is pure software built
+on these validated pieces.
 
-#### 12a — Multi-board chain addressing `[ ]`
+#### 12a — Multi-board chain support `[ ]`
 
-**File targets**: `drivers/bms-afe-ltc6802/src/lib.rs`.
+**Datasheet extraction first** (10 minutes, do not skip):
 
-1. `pub struct Ltc6802Chain<SPI> { inner: Ltc6802<SPI>, addresses: [u8; 8], count: usize }`.
-2. Broadcast write commands use address nibble 0x0 per the datasheet
-   (all boards write simultaneously); addressed commands encode the board
-   address in the command byte's address nibble.
-3. `pub fn read_chain_voltages(&mut self) -> Result<ChainVoltages, Error>`
-   iterating boards into a combined `[i32; 12*8]`-style structure or a
-   callback `for_each_board(impl FnMut(usize, &[u16; 12]))` to stay
-   allocation-free.
-4. Document: LTC6802-1 is addressable-standalone, LTC6802-2 is
-   daisy-chainable — the chain API must model which variant, since -2 uses
-   a shifted-through protocol rather than parallel addressing. Add
-   `pub enum Ltc6802Variant { Dash1, Dash2 }` mirroring the driver crate's
-   existing command selection. **Check docs/LTC6802-2.pdf for the exact
-   daisy-shift read framing before implementing the -2 path.**
+```
+pdftotext -layout docs/LTC6802-1.pdf - | grep -n -i -A5 "address"
+pdftotext -layout docs/LTC6802-2.pdf - | grep -n -i -B2 -A10 "daisy"
+```
 
-**Tests**: `chain_broadcast_write_uses_address_zero`,
-`chain_addressed_read_encodes_board_nibble` (mock SPI asserting command
-bytes), `chain_voltages_iterates_all_boards`.
+Extract: (a) how the address nibble in the first command byte selects
+boards on the -1 (parallel-addressed bus), (b) whether the -2 is a true
+shift-through daisy chain and how reads return data in chain order. Write
+the findings as comments at the top of the new chain module **before**
+writing logic — the two variants need different chain models.
+
+**Implementation**:
+
+1. Add `pub enum Ltc6802Variant { Dash1Addressable, Dash2DaisyChain }` in
+   lib.rs next to the command constants.
+2. New struct after the existing `Ltc6802<SPI>` impl block:
+   ```rust
+   pub struct Ltc6802Chain<SPI> {
+       spi: SPI,
+       variant: Ltc6802Variant,
+       /// -1: parallel addresses (typically 0..n). -2: positional count.
+       boards: u8,
+   }
+   ```
+3. API:
+   - `pub fn new(spi: SPI, variant: Ltc6802Variant, boards: u8) -> Self`
+     — debug_assert boards in 1..=8.
+   - `pub fn broadcast_write_config(&mut self, discharge_bits: u16) ->
+     Result<(), Error>` — address 0 broadcast per datasheet.
+   - `pub fn start_chain_conversion(&mut self, discharge_permitted: bool)`
+     — one broadcast STCVAD/STCVDC for all boards simultaneously.
+   - `pub fn read_all_cell_voltages(&mut self, out: &mut [[MilliVolts; 12];
+     8]) -> Result<usize, Error>` — fills `boards` entries, returns count.
+     Caller allocates; no heap in no_std. For -1: loop addresses with
+     `addressed_command`. For -2: single read transaction, shift order per
+     the extraction notes.
+4. Error type: promote the current implicit error handling into
+   `pub enum Ltc6802Error<SPIE> { Spi(SPIE), Pec }` — verify what exists
+   first; if reads currently ignore PEC, add PEC verification in this item
+   since readback correctness now matters across multiple boards.
+
+**Tests** (mock SPI scripted-transaction pattern already used in this crate):
+- `chain_broadcast_write_uses_broadcast_address` — command byte assertions.
+- `chain_addressed_read_increments_board_addresses` — 3-board -1 chain: read
+  commands carry addresses in order, cell data lands in `out[0..3]` in
+  address order.
+- `chain_conversion_is_single_broadcast` — exactly one SPI transaction for
+  conversion start regardless of board count.
+- `chain_read_detects_pec_failure_per_board` — corrupt one board's trailing
+  byte, expect error identifying which board (or first-failure semantics,
+  document choice).
+
+**Gate**: `cargo test -p bms-afe-ltc6802 && cargo clippy -p bms-afe-ltc6802 --all-targets -- -D warnings` then commit.
 
 #### 12b — Open-wire detection flow `[ ]`
 
-1. `pub fn start_open_wire_conversion()` — STOWAD command exists as a
-   constant; add the transaction helper.
-2. `pub fn detect_open_wires(cells: &[u16; 12]) -> u16` returning a bitmask.
-   Document the detection rule: after open-wire conversion (pull-ups
-   active), a cell reading pinned at full-scale or near-zero while its
-   neighbor reads normal indicates a broken sense wire. Thresholds:
-   flag if `cell[i] >= 0xFFE` or `cell[i] <= 2` raw counts **and** the
-   adjacent cell deviates from its open-wire-expectation by > 500 counts.
-   **Validate thresholds against the datasheet open-wire section before
-   finalizing** — extraction of that section is a required step.
-3. Core integration: `open_wire` bitmask already exists in the hal
-   measurement frame; wire `detect_open_wires` results into it in the
-   acquisition layer (firmware, item 15) — driver-side just provides the
-   primitive.
+**Datasheet extraction first**:
 
-**Tests**: `open_wire_flags_stuck_high_cell`,
-`open_wire_flags_stuck_low_cell`, `open_wire_ignores_normal_spread`.
+```
+pdftotext -layout docs/LTC6802-1.pdf - | grep -n -i -B3 -A15 "open wire"
+pdftotext -layout docs/LTC6802-1.pdf - | grep -n -i -B2 -A8 "STOWAD"
+```
+
+Extract how the open-wire conversion works electrically (the part uses
+current sources/pull-ups during STOWAD; a broken sense wire makes the
+affected cell pin float to a characteristic reading) and what signature
+the datasheet describes. Record the exact expected signature as a comment.
+
+**Implementation**:
+
+1. In the `Ltc6802<SPI>` impl (next to `start_cell_conversion`):
+   `pub fn start_open_wire_conversion(&mut self) -> Result<(), SPI::Error>`
+   — transmit `addressed_command(self.address, STOWAD)` using the same
+   transaction pattern as the other start commands.
+2. Free function next to `decode_flags`:
+   ```rust
+   /// Returns a bitmask of cells whose post-STOWAD readings match the
+   /// open-wire signature extracted from the datasheet. `cells` are raw
+   /// 12-bit ADC counts (use decode_cell_voltages_raw or pre-decode data —
+   /// check which representation is available; if only MilliVolts exist,
+   /// accept those and convert thresholds accordingly: 1.5 mV/count).
+   pub fn detect_open_wires(cells: &[u16; 12]) -> u16
+   ```
+3. Detection algorithm (finalize constants from the extraction):
+   - For each cell i: reading at/near full-scale (`>= FULL_SCALE_MINUS`
+     where FULL_SCALE_MINUS = 0xFFE initially) OR at/near zero
+     (`<= NEAR_ZERO` = 2 initially) while the adjacent cells read in the
+     normal conversion range indicates the sense-wire break.
+   - Edge case: cell 0 has only one neighbor; document that a broken
+     lowest-wire shows in cell 0's reading alone with reduced confidence.
+   - Edge case: adjacent broken wires produce adjacent signatures — the
+     bitmask must be able to carry both bits; do not early-exit.
+4. Document: the mask is consumed by the acquisition layer into
+   `MeasurementFrame.open_wire` (hal frame field already exists); core
+   fault mapping already exists via open-wire injection scenarios — verify
+   in engine.rs that nonzero open_wire maps to a fault kind, and if it
+   maps to MeasurementInvalid note that in the module docs.
+
+**Tests**:
+- `open_wire_flags_stuck_high_cell` — cells[5] = 0xFFF, others normal →
+  bit 5 set.
+- `open_wire_flags_stuck_low_cell` — cells[2] = 0, others normal → bit 2.
+- `open_wire_ignores_normal_spread` — realistic spread (±30 counts) → 0.
+- `open_wire_adjacent_breaks_flag_both` — cells[3]=cells[4]=signature →
+  bits 3+4.
+
+**Gate**: same as 12a; separate commit.
 
 #### 12c — Config readback verification `[ ]`
 
-1. `pub enum Ltc6802Error { Spi, Pec, ConfigMismatch }` — extend existing.
-2. `pub fn write_config_verified(&mut self, cfg: &Config) -> Result<(), Error>`
-   — write, then RDCFG readback, compare all 6 config bytes + PEC.
-3. Document the datasheet behavior: readback must occur within the same
-   wakeup window (tIDLE ~ ms) or the device may have re-entered standby.
+**Implementation**:
 
-**Tests**: `write_config_verified_detects_echo_mismatch` (mock SPI returns
-corrupted byte 3), `write_config_verified_accepts_exact_echo`.
+1. Extend error enum with `ConfigMismatch { byte_index: usize }` (carrying
+   the index aids field debugging at trivial cost).
+2. In `Ltc6802<SPI>` impl:
+   ```rust
+   pub fn write_config_verified(&mut self, discharge_bits: u16)
+       -> Result<(), Ltc6802Error<SPI::Error>>
+   ```
+   Sequence: (a) existing `write_config` transaction; (b) RDCFG addressed
+   read of 6 config bytes + PEC; (c) verify PEC with `pec8`; (d) compare
+   byte-for-byte against what `encode_config` produced locally; mismatch →
+   `ConfigMismatch{byte_index}` with the first differing index.
+3. Timing note from validation: the device returns 0xFF when a read
+   targets conversion-not-ready state; document that write-verified must
+   only run outside conversion windows (acquisition layer ordering: config
+   write at init and at balancing-mask updates, never mid-conversion).
+4. Call-site migration: acquisition init (item 15b) uses
+   `write_config_verified` exclusively; plain `write_config` remains for
+   the broadcast fast path in chains but is documented as unverified.
 
-**Effort**: one session total for 12a+12b+12c. No hardware needed.
+**Tests**:
+- `write_config_verified_accepts_exact_echo` — mock echoes the config → Ok.
+- `write_config_verified_detects_echo_mismatch` — mock corrupts byte 3 →
+  `ConfigMismatch{byte_index: 3}`.
+- `write_config_verified_rejects_bad_pec` — valid echo, corrupted PEC byte
+  → `Pec` error (distinguish from mismatch).
 
----
+**Gate**: same; separate commit. Item 12 complete → update section 8 table.
 
 ### Item 13 — ADBMS68xx driver completion `[~]` — protocol validated, integration helpers remain
 
+Existing validated inventory: full 6830 command set (`WRCFGA=0001` ..
+`PLADC_6830=0718`), legacy LTC command aliases, PEC15 command framing,
+PEC10+counter data verification, CFGA/CFGB encoding with UV/OV in CFGB,
+device variant model (TwelveChannel legacy / SixteenChannel 6830),
+`read_chain_cell_voltages` single-order implementation, `read_aux_group`,
+shared timing constants `WAKEUP_READY_US=500`, `IDLE_TIMEOUT_US=4300`,
+`WAKEUP_PULSE_WAIT_US=500`, `ADC_CONVERSION_TIME_US=5500`,
+`REDUNDANT_CONVERSION_TIME_US=8000`. File-size note: check `wc -l` before
+starting — if over 600 lines, split into `src/pec.rs` (crc15/crc10 +
+counter), `src/commands.rs` (command constants), `src/device.rs` (driver
+structs) as the first micro-step and re-verify before proceeding.
+
 #### 13a — Chain read ordering `[ ]`
 
-**File targets**: `drivers/bms-afe-adbms68xx/src/lib.rs` (consider splitting
-into `src/pec.rs`, `src/commands.rs`, `src/device.rs` when it exceeds ~600
-lines — check current size first).
+**Datasheet extraction first**:
 
-1. Real isoSPI daisy chains return the **furthest** device first on read.
-   Verify against adbms6830b.pdf "Daisy-Chain Communication" section —
-   extract the exact paragraph before implementing.
-2. `pub enum ChainOrder { NearestFirst, FurthestFirst }` as a config knob
-   on the chain struct; default `FurthestFirst` if datasheet confirms.
-3. Apply inversion in `read_chain_cell_voltages` so callers always receive
-   logical board order (board 0 = nearest the host).
+```
+pdftotext -layout docs/adbms6830b.pdf - | grep -n -i -B2 -A12 "daisy-chain"
+pdftotext -layout docs/adbms6830b.pdf - | grep -n -i -B2 -A10 "shift"
+```
 
-**Tests**: `chain_read_reorders_furthest_first` (3-device mock),
-`chain_read_nearest_first_passthrough`.
+Determine definitively: in a stacked-read transaction, does the first data
+byte out of the host-side device belong to the nearest or furthest device?
+The bruinformula/mk11 vendored ADI driver (`/tmp` clone may be gone —
+re-clone if needed) has chain-loop indexing that reveals the order
+empirically; cross-check both sources and record both citations in the
+module comment.
+
+**Implementation**:
+
+1. `pub enum ChainOrder { NearestFirst, FurthestFirst }` at module level.
+2. Chain struct gains `order: ChainOrder` (constructor parameter, no
+   default — force the board integration to make the choice explicit;
+   document which value the datasheet implies as the correct one).
+3. Reorder inside `read_chain_cell_voltages`: after collecting per-device
+   decoded frames in wire order into a fixed `[DeviceFrame; MAX_CHAIN]`
+   scratch array, copy into the output in logical order: if
+   `FurthestFirst`, wire index 0 maps to output slot `count-1-i` — write
+   the inversion as an explicit loop with a comment citing the datasheet
+   section, not a clever iterator chain.
+4. `MAX_CHAIN` constant: pick 8 (matches LTC6802 chain constant) unless
+   datasheet specifies a larger validated maximum; ADBMS6830 datasheet
+   states a maximum number of stacked devices — extract and use it if
+   smaller.
+
+**Tests**:
+- `chain_read_reorders_furthest_first` — 3 devices, wire data tagged by
+  recognizable per-device values (device k cells all read k*100+1 mV) →
+  output[0] carries device-0 (nearest) values regardless of wire order.
+- `chain_read_nearest_first_passthrough` — same rig, other order → output
+  matches wire order.
+- `chain_read_single_device_order_irrelevant` — count 1, both orders equal.
+
+**Gate**: `cargo test -p bms-afe-adbms68xx` green, commit.
 
 #### 13b — Wakeup helper `[ ]`
 
-1. `pub fn wakeup_chain<SPI>(spi: &mut SPI, devices: usize) -> Result<(), Error>`
-   — one CS low-high pulse per chained device using the validated shared
-   constants (`adbms68xx::WAKE_PULSE_US`, `WAKE_DWELL_US` = 500 µs,
-   `TIDLE_MS` = 4.3 ms). Driver generates pulses; host owns the post-wake
-   delay since the codec is blocking-only.
-2. Document: board integration owns wake scheduling; if any transaction
-   fails with all-zero/all-0xFF data the chain has likely gone idle-asleep.
+**Implementation**:
 
-**Tests**: mock-SPI pulse-count assertion (pulses == device count).
+1. New free function in the device module:
+   ```rust
+   /// Generates the isoSPI wake sequence: one CS low-high pulse per
+   /// chained device with WAKE_PULSE_US low time. Blocking; the caller
+   /// must delay WAKEUP_READY_US after return before the first command,
+   /// and must complete the first transaction within IDLE_TIMEOUT_US or
+   /// the chain returns to sleep. Datasheet: adbms6821-adbms6822 VWAKE
+   /// 400 mV for >= 240 ns tDWELL, tREADY 10 us; the conservative host
+   /// timing here uses the validated shared constants.
+   pub fn wakeup_chain<SPI, CS, D>(
+       spi: &mut SPI, cs: &mut CS, delay: &mut D, devices: usize,
+   ) -> Result<(), SPI::Error>
+   where CS: embedded_hal::digital::OutputPin, D: /* delay trait in use */
+   ```
+   Check how the existing driver models CS (manual OutputPin vs SPI
+   hardware CS) — the existing transactions keep command+read in one CS
+   transaction, so CS is manual; follow that pattern exactly.
+2. Pulse loop: for each device: cs low, delay 5 µs (>= 240 ns tDWELL with
+   wide margin), cs high, delay 5 µs. After the loop the caller waits
+   `WAKEUP_PULSE_WAIT_US` (500 µs worst-case tWAKE) — document this split
+   because codec-level functions cannot know the host's timer.
+3. Document idle-timeout handling contract: any read returning all-0xFF or
+   all-zero data after a previously working chain indicates mid-session
+   sleep; the acquisition layer should treat it as `AfeCommunication`
+   fault evidence and re-wake — do not implement retry logic inside the
+   codec (single-responsibility), document it in the function docs.
 
-#### 13c — Auxiliary/NTC integration `[ ]`
+**Tests**: mock CS pin recording transitions: `wakeup_chain_pulses_once_per_device`
+(count low-high edges == devices), `wakeup_chain_cs_ends_high`.
 
-1. `read_aux_group` exists — verify which GPIO channels land in which
-   groups for the ADBMS6830 (GPIO1-5 in groups A/B of the aux register
-   set; extract the exact table from the datasheet).
-2. `pub trait NtcConverter { fn convert(&self, adc_mv: u32) -> i32 }` —
-   returns decidegrees C.
-3. `pub struct LookupNtc<const N: usize> { table: [(u32, i32); N] }` —
-   voltage-to-temp lookup with linear interpolation; supply constructor
-   validation (monotonically ordered).
-4. `pub fn read_temperatures(&mut self, conv: &impl NtcConverter) ->
-   Result<[i32; NTEMP], Error>` mapping GPIO channels → frame temperature
-   slots.
+**Gate**: tests green, commit.
 
-**Tests**: `lookup_ntc_endpoints_exact`, `lookup_ntc_midpoint_interpolates`,
-`lookup_ntc_rejects_unsorted_table` (compile-time or constructor panic).
+#### 13c — Auxiliary/NTC temperature integration `[ ]`
+
+**Datasheet extraction first**:
+
+```
+pdftotext -layout docs/adbms6830b.pdf - | grep -n -i -B2 -A10 "RDAUXA"
+pdftotext -layout docs/adbms6830b.pdf - | grep -n -i "GPIO" | head -20
+```
+
+Extract exactly which GPIO/aux channels live in RDAUXA vs RDAUXB for the
+6830, their data format (same signed 16-bit +10000 offset scheme as cells,
+or plain unsigned?), and the VREF2-based ratiometric note if present —
+NTC divider measurements are typically ratiometric to the regulator, which
+changes conversion math. Record findings as module comments.
+
+**Implementation**:
+
+1. `pub trait NtcConverter { fn convert(&self, adc_raw: i32) -> i32; }` —
+   input in the aux channel's native units, output decidegrees Celsius.
+   Trait (not closure) so board integrations can carry calibration state.
+2. `pub struct LookupNtc<const N: usize> { pub table: [(i32, i32); N] }`
+   — `(input, decidegrees)` pairs sorted by input. Constructor
+   `pub fn new(table) -> Result<Self, ()>` rejecting non-monotonic input.
+3. `impl NtcConverter for LookupNtc<N>`: binary search (or linear scan —
+   N is small, prefer simple linear scan with comment) + linear
+   interpolation in i64 intermediate to avoid overflow; clamp at endpoints
+   rather than extrapolating.
+4. `pub fn read_temperatures<const NTEMP: usize>(&mut self, conv: &impl
+   NtcConverter, out: &mut [i32; NTEMP]) -> Result<(), Error>` — reads
+   RDAUXA (+RDAUXB if NTEMP requires), converts each channel through the
+   trait. NTEMP is const-generic because boards populate different counts.
+5. Provide a reference 10k B=3950 table constructor behind a doc example —
+   do NOT hardcode it as a default (board-specific), but including the
+   generator math as a tested helper `pub fn ntc3950_table() -> [(i32,i32);
+   N]`-ish function is acceptable if kept generic; decide at implementation
+   and document.
+
+**Tests**:
+- `lookup_ntc_endpoints_exact` — exact table input yields exact output.
+- `lookup_ntc_midpoint_interpolates` — midpoint input yields arithmetic
+  mean of neighbors.
+- `lookup_ntc_clamps_out_of_range` — beyond-endpoint input clamps.
+- `lookup_ntc_rejects_unsorted` — constructor error on non-monotonic.
+- `read_temperatures_maps_gpio_order` — mock aux data → correct slot order.
+
+**Gate**: tests green, commit.
 
 #### 13d — PWM discharge integration `[ ]`
 
-1. `write_pwm` exists for the PWM halves — verify against validated WRPWM1/
-   WRPWM2 commands, add `pub fn mask_to_pwm(mask: u16, active_duty: u8) ->
-   [u8; 16]` converting the core balancing bitmask into per-cell PWM nibble
-   duty values (0 = off, 0xF = 100%, per datasheet 4-bit duty encoding —
-   extract exact encoding from the datasheet PWM section first).
-2. Test: `mask_to_pwm_full_mask_all_active`, `mask_to_pwm_zero_mask_all_off`,
-   `mask_to_pwm_sparse_mixed`.
+**Datasheet extraction first**:
 
-**Effort**: one to two sessions. No hardware needed.
+```
+pdftotext -layout docs/adbms6830b.pdf - | grep -n -i -B2 -A10 "PWM"
+```
 
----
+Extract the exact per-cell duty encoding (nibble width, 0x0 vs 0xF
+meaning, any dead-time behavior) and which cells map to WRPWM1 vs WRPWM2
+registers for the 16-channel part — the 6830's mapping may differ from
+legacy 12-channel parts.
+
+**Implementation**:
+
+1. Verify existing `write_pwm` against the extraction; fix mapping if the
+   16-channel layout differs.
+2. `pub fn mask_to_pwm(mask: u16, active_duty: u8) -> [u8; 16]` —
+   per-cell nibble: bit set → `active_duty & 0xF`, clear → 0. Document
+   duty semantics (0xF = continuous, per datasheet extraction).
+3. `pub fn write_balancing_pwm(&mut self, mask: u16, active_duty: u8) ->
+   Result<(), Error>` — convenience composing the two; acquisition layer
+   calls this directly with the core `BalancingController` output mask.
+4. Interaction note: balancing during measurement corrupts readings on
+   shared-sense hardware — document that the acquisition layer should
+   sequence (measure with PWM off or accept the documented distortion);
+   the 6830's MUTE/UNMUTE commands exist precisely for discharge-freeze
+   during measurement — verify in datasheet whether MUTE affects discharge
+   FETs and add `mute()`/`unmute()` transaction helpers if not already
+   present (constants exist).
+
+**Tests**:
+- `mask_to_pwm_full_mask_all_active`, `mask_to_pwm_zero_mask_all_off`,
+  `mask_to_pwm_sparse_mixed` — exact nibble packing assertions.
+- `write_balancing_pwm_emits_both_registers` — mock transaction byte check.
+
+**Gate**: full `./scripts/verify.sh`, commit, update section 8.
 
 ### Item 14 — BQ769x0 driver completion `[~]` — encodings validated, transactions remain
 
+Existing validated inventory: register map (`SYS_STAT=0x00`, `CELLBAL1-3
+=0x01-0x03`, `SYS_CTRL1/2=0x04/0x05`, `PROTECT1/2/3=0x06-0x08`,
+`OV_TRIP=0x09`, `UV_TRIP=0x0A`, `CC_CFG=0x0B`, `VC1_HI=0x0C`,
+`BAT_HI=0x2A`, `TS1/2/3_HI=0x2C/0x2E/0x30`, `CC_HI=0x32`,
+`ADCGAIN1=0x50`, `ADCOFFSET=0x51`, `ADCGAIN2=0x59`), status bit constants
+(`STAT_*`), calibrated cell decode with runtime gain/offset readback,
+full 16-bit BAT decode at 1.532 mV/LSB, middle-8 trip encoding +
+`write_trip_thresholds`, FET control, CRC-8 helper function.
+**Residual risk note**: everything is reference-validated
+(IvanLi-CN/bq769x0-async-rs, LibreSolar) not TI-datasheet-validated —
+item 5x-f tracks closing this.
+
 #### 14a — CRC-enabled transaction mode `[ ]`
 
-**File targets**: `drivers/bms-afe-bq769x0/src/lib.rs`.
+**Reference extraction first** (datasheet transaction format, from
+IvanLi-CN clone — re-clone if /tmp expired): the exact byte sequencing of
+CRC-enabled I2C reads. Known shape: each data byte is followed by its own
+CRC byte computed over `(device_addr_write, reg, data)` for the first byte
+and `(device_addr_read, data)` for subsequent bytes — **verify this exact
+construction in the reference source before implementing; getting the
+seed bytes wrong makes every CRC wrong.**
 
-1. The CRC-8 helper exists. Wire it into transactions: when enabled
-   (SYS_CTRL1 BIT6 = 1), every read returns device+data+CRC byte groups and
-   every write must append the computed CRC. Implement
-   `pub struct Bq769x0Crc<I2C>` wrapper or a runtime flag — prefer wrapper
-   type so the cost vanishes when unused (zero-cost abstraction).
-2. Read path verification, write path generation; corrupted-CRC read
-   returns `Error::Crc`.
+**Implementation**:
 
-**Tests**: `crc_read_rejects_corrupted_byte`, `crc_write_appends_correct_byte`,
-`crc_disabled_passes_through` — mock-I2C level.
+1. Zero-cost wrapper type after the main driver struct:
+   ```rust
+   pub struct Bq769x0Crc<I2C> { inner: Bq769x0<I2C> }
+   ```
+   with `pub fn new(inner) -> Self`, `pub fn inner(self) -> Bq769x0<I2C>`
+   escape hatch, and the same measurement API surface forwarded.
+2. Read path: for an N-byte register read the wire carries 2N bytes
+   interleaved `(data, crc)`; verify each with the extracted seed
+   construction; first failure returns `Error::Crc { byte_index }`.
+   Extend the error enum accordingly.
+3. Write path: append computed CRC byte after each data byte in the
+   transaction buffer; multi-byte writes interleave per datasheet.
+4. Enabling: CRC mode is active when SYS_CTRL1 bit6 (`CTRL1_CRC_EN` —
+   check whether this constant exists; add if missing) is set. Provide
+   `pub fn enable_crc_mode(&mut self) -> Result<(), Error>` performing the
+   SYS_CTRL1 update — **note the chicken-and-egg**: the write that enables
+   CRC is itself still uncrc'd; document.
+5. Do NOT change the default constructor behavior — CRC remains opt-in
+   per board integration.
+
+**Tests** (mock-I2C scripted transactions):
+- `crc_read_rejects_corrupted_byte` — flip bit in second data byte's CRC
+  → `Error::Crc{byte_index: 1}`.
+- `crc_read_accepts_valid_sequence` — full 2-byte BAT read with correct
+  CRCs → Ok and correct decode.
+- `crc_write_appends_correct_byte` — write transaction byte-exactness.
+- `crc_disabled_passes_through` — plain driver ignores CRC bytes
+  entirely (documents non-CRC behavior unchanged).
+
+**Gate**: `cargo test -p bms-afe-bq769x0` green, commit.
 
 #### 14b — Protection configuration write path `[ ]`
 
-1. `pub struct ProtectionConfig { ov_trip_mv: u16, uv_trip_mv: u16,
-   ocd: OcdThreshold, scd: ScdThreshold, ov_delay: OvDelay, uv_delay: UvDelay,
-   ocd_delay, scd_delay }` with enums matching the datasheet encodings.
-   **Residual risk**: exact PROTECT1/2/3 bitfields are reference-validated,
-   not TI-datasheet-validated. Either accept (document in README) or obtain
-   TI PDFs.
-2. `pub fn write_protection_config(&mut self, cfg: &ProtectionConfig) ->
-   Result<(), Error>` writing PROTECT1/2/3 + OV/UV_TRIP (the latter via the
-   existing validated `write_trip_thresholds`).
-3. Per-bit unit tests against the reference implementation's documented
-   encodings.
+**Reference extraction first**: PROTECT1/2/3 bit layouts from the
+IvanLi-CN source (its register docs are datasheet-transcribed):
 
-**Tests**: `protect1_encodes_ov_delay_and_threshold`,
-`protect3_encodes_ocd_scd_pairs`, roundtrip through mock registers.
+- PROTECT1: RSNS bit, OCD delay bits, OCD threshold bits — extract positions
+- PROTECT2: OV delay bits, UV delay bits, OV/UV disable — extract positions
+- PROTECT3: SCD delay bits, SCD threshold bits — extract positions
+
+Record the extracted tables verbatim as comments in the source next to
+the encoder (facts/register meanings, license-safe).
+
+**Implementation**:
+
+1. Enums with explicit discriminants matching hardware encodings:
+   ```rust
+   pub enum OvDelay { S1 = 0b00, S2 = 0b01, /* extract full set */ }
+   pub enum UvDelay { /* .. */ }
+   pub enum OcdThreshold { Mv8 = 0, /* extract — note RSNS doubles scale */ }
+   pub enum ScdThreshold { /* .. */ }
+   ```
+   Each enum gets `fn bits(self) -> u8` and exhaustive unit tests.
+2. `pub struct ProtectionConfig` fields: ov/uv delay+enable, ocd/scd
+   threshold+delay+enable, `rsns_high_gain: bool`. Document the design
+   intent: the core engine is the primary protection authority; these
+   hardware comparators are the independent backstop — configure them
+   slightly wider than software thresholds (document suggested margins:
+   OV hardware = software + 50 mV, delays one step longer) so software
+   acts first in normal operation.
+3. `pub fn encode_protect_registers(cfg) -> [u8; 3]` pure function +
+   `pub fn write_protection_config(&mut self, cfg) -> Result` writing
+   PROTECT1/2/3 then calling existing `write_trip_thresholds`.
+4. `pub fn readback_protection_config(&mut self) -> Result<ProtectionConfig>`
+   — decode inverse for verification; `write_protection_config_verified`
+   composes them.
+
+**Tests**:
+- `protect1_bit_layout` / `protect2_bit_layout` / `protect3_bit_layout` —
+  table-driven against extracted encodings.
+- `protection_config_roundtrip` — encode→decode identity over the full
+  enum product (small enough for exhaustive loop).
+- `write_protection_verified_detects_mismatch` — mock corruption.
+
+**Gate**: tests green, commit.
 
 #### 14c — Coulomb counter integration `[ ]`
 
-1. `pub fn cc_to_microamp_hours(count: i16, sense_resistor_uohm: u32) -> i64`
-   — CC counts over the 250 ms conversion period; scale: count × 8.44 µV/LSB
-   (validate constant against reference) × 0.25 s / R.
-2. Wire into the acquisition layer so the core estimator gets coulomb-count
-   cross-check data — document as optional validation signal, not primary
-   (the core already coulomb-counts in software).
+**Reference extraction first**: CC LSB size in µV and the conversion
+period (250 ms nominal) from IvanLi-CN register docs; CC is a signed
+integrating register read-and-reset on read — verify read-reset semantics,
+it affects integration correctness fundamentally.
 
-**Tests**: `cc_conversion_known_values` — table-driven.
+**Implementation**:
+
+1. Constant `pub const CC_LSB_UV_X100: u32 = 844;` (8.44 µV × 100 —
+   verify) and `pub const CC_PERIOD_US: u32 = 250_000`.
+2. ```rust
+   /// Converts one CC sample pair into signed microamp-hours.
+   /// count: signed 16-bit CC value. sense_uohm: shunt in micro-ohms.
+   /// Math: uV = count * CC_LSB_UV/100; uAh = uV/R * period_hours
+   ///     = count * 8.44e-6 V / (sense*1e-6)ohm * (0.25/3600)h * 1e6 uA/A
+   /// Implement in i64; document overflow bounds (abs count 32767 *
+   /// 8.44 µV = 276 mV max — fine for i64 regardless).
+   pub fn cc_to_microamp_hours(count: i16, sense_uohm: u32) -> i64
+   ```
+   Guard division-by-zero: `sense_uohm == 0` returns 0 with a
+   debug_assert (config error, not runtime data).
+3. `pub fn read_cc_microamp_hours(&mut self, sense_uohm) -> Result<i64>`
+   composing the register read + conversion; document the read-reset
+   race: a conversion completing between hi/lo byte reads can tear the
+   value — read both bytes in one I2C transaction (the device snapshot-
+   locks on first byte — verify in reference) so tearing does not occur.
+4. Core wiring note (no core change in this item): acquisition layer may
+   feed CC-derived uAh into the estimator as a cross-check channel in a
+   future item; record the interface expectation in a module doc comment.
+
+**Tests**: `cc_conversion_known_values` — table: count 1000, 1000 uohm →
+expected uAh computed by hand in the test comment; negative counts;
+zero-guard behavior.
+
+**Gate**: tests green, commit.
 
 #### 14d — Variant initialization sequencing `[ ]`
 
-1. `pub fn init_variant(&mut self) -> Result<(), Error>`: read/type-check
-   per variant (bq76920 = 5 cells / CELLBAL1 only, bq76930 = 10 cells /
-   CELLBAL1-2, bq76940 = 15 cells / CELLBAL1-3), document power-on defaults
-   that must be scrubbed (per reference: disable unwanted protections
-   initially so the host controls protection policy in software).
-2. Test with mock per variant.
+**Implementation**:
 
-**Effort**: one session. No hardware needed. **Blocking question**: obtain
-TI datasheets or accept reference-validated risk? (see section 6)
+1. Verify how variants are currently modeled (`Bq769x0Variant` or similar
+   — read the existing enum first) and extend with:
+   `pub fn cells_per_variant(v) -> usize` (920:5, 930:10, 940:15) and
+   `pub fn cellbal_registers(v) -> u8` (1/2/3).
+2. ```rust
+   pub fn init_variant(&mut self) -> Result<(), Error>
+   ```
+   Sequence: (a) read SYS_STAT, clear any latched XREADY/alert bits by
+   writing them back (per reference init pattern — extract exact
+   clear-on-write semantics); (b) verify CELLBAL registers beyond the
+   variant's count are zero/unused; (c) write protection config with
+   hardware comparators disarmed-but-configured per item 14b default —
+   decide and document whether init leaves protections enabled or
+   host-controlled; (d) enable CC continuous conversion via CC_CFG if
+   that's what the bit does — verify against reference; (e) FET state:
+   document power-on default and whether init asserts host control.
+3. Strictly document every step's datasheet/reference provenance inline;
+   anything uncertain gets `// VALIDATE:` comment and is listed in the
+   5x-f risk note.
 
----
+**Tests**: `init_sequence_per_variant` — mock expects exact transaction
+script per variant; `init_rejects_unexpected_status` — device reporting
+stuck XREADY after clear attempt → error.
+
+**Gate**: full `./scripts/verify.sh`, commit, update section 8 table row.
 
 ### Item 15 — Real STM32G474 acquisition wiring `[~]` — board.rs done, wiring remains
 
@@ -472,197 +869,526 @@ The proposed default pin table lives in `firmware/board.rs`:
 
 | Function | Proposed pin | Notes |
 |---|---|---|
-| AFE SPI (SPI1) | PA5 SCK / PA6 MISO / PA7 MOSI / PA4 CS | blocking-mode driver |
+| Status LED | PA5 | Nucleo user LED |
+| FDCAN1 TX/RX | PA12/PA11 | 500 kbit/s, extended frames |
+| Contactor negative drive | PB0 | low-side driver enable |
+| Contactor precharge drive | PB1 | precharge resistor path |
+| AFE SPI | SPI1 PA5-PA7 | **known conflict: PA5 is also the LED — production board moves LED or remaps SPI** |
+| AFE chip select | PA4 | isoSPI bridge or direct SPI |
 | Current sense | ADC1_IN1 (PA0) | ratiometric Hall 0.5–4.5 V |
 | Pack voltage divider | ADC1_IN2 (PA1) | ratio TBD by hardware |
 | Link voltage divider | ADC1_IN3 (PA2) | ratio TBD by hardware |
-| Contactor feedback + | PB0 | aux contact input |
-| Contactor feedback − | PB1 | aux contact input |
-| Contactor drive +/−/pre | TIM3 CH1/CH2/CH3 (PA6/PB0/PB1 conflict!) | **must resolve — overlaps with SPI/feedback in current draft** |
-| FDCAN1 | PA11 RX / PA12 TX | as currently wired |
-| HVIL input | TBD | |
-| Isolation monitor | TBD | |
-| Charger detect / wake | TBD | |
+| HVIL input | PB12 | digital loop status |
+| Isolation monitor | PB13 | digital fault output of IMD |
+| Contactor aux feedback | PB14/PB15/PA8 | negative/precharge/main aux contacts |
+| Charger detect / wake | TBD | not yet assigned |
 
-**Action**: user must provide the actual board pinout or approve corrected
-defaults. Then pin conflicts in the draft table must be resolved and the
-table updated. Everything below in item 15 proceeds behind
+(the authoritative copy of this table lives in `firmware/board.rs`; keep
+the two in sync when pins change)
+
+**Resolution steps once the user answers**:
+
+1. Rewrite the board.rs pin table to the real assignments, resolving the
+   PA5 LED/SPI note and assigning charger-detect.
+2. Assign contactor PWM timer channels for pull-in/hold: pick TIM channels
+   whose pins do not collide with the table — STM32G474 timer-pin muxing
+   means the candidate pins depend on the final table; cross-check against
+   the STM32G474 datasheet AF tables (document acquisition, section 6).
+3. Update `BoardPins` struct fields to match; compile check on target.
+4. Record the confirmation date/source in board.rs header comment so the
+   assumption-audit in item 18 can distinguish confirmed from assumed pins.
+
+**Everything below in item 15 proceeds behind
 `feature = "simulated-hardware"` so host compile checks stay meaningful
-regardless.
+regardless of the pinout answer.**
 
 #### 15b — SPI AFE integration `[ ]` — compilable now, validation needs hw
 
-1. Instantiate `embassy_stm32::spi::Spi` in blocking mode in main, move
-   into the acquisition task at spawn time.
-2. Write `struct BlockingSpiAdapter<'a>(&'a mut Spi<'a, Blocking>)` (or a
-   static-mut-free variant using embassy `Mutex`) implementing the driver's
-   `CellMonitorBlocking` trait expectations — actually the drivers own the
-   SPI generic, so instantiate `Adbms68xx<Spi>` directly. **Decide**: direct
-   ownership per driver vs shared-bus wrapper; direct is simpler, chain is
-   one device anyway.
-3. Replace `placeholder_frame()` in the acquisition task with real reads:
-   wake chain → ADCV broadcast → wait tREFUP+conversion → read groups →
-   decode into `MeasurementFrame`. Keep the placeholder behind
-   `feature = "simulated-hardware"`.
-4. SPI timing budget: document required clock (datasheet max), CS setup
-   timing, and isoSPI transceiver implications (ADBMS6822 in the path adds
-   no extra host-visible latency, it's transparent).
+**Micro-steps in order**:
 
-**Verification**: `cargo check` with and without the simulated feature.
-Hardware validation: logic-analyzer capture of first enumerated read
-(document steps in board validation checklist, item 17e).
+1. In `main.rs` peripheral setup: construct SPI1 with the board pins —
+   `embassy_stm32::spi::Spi::new_blocking(p.SPI1, pins..., config)`. Config:
+   mode 3 or 0 per AFE datasheet requirement — **extract from
+   adbms6830b.pdf: `pdftotext -layout docs/adbms6830b.pdf - | grep -n -i
+   -B2 -A8 "CPHA\|CPOL\|SPI mode"`** — record the required mode as a
+   constant with citation. Clock: extract the 6830's maximum SPI clock;
+   the 6822 isoSPI transceiver is transparent but note its presence in a
+   comment.
+2. Ownership decision (implement the simple one): the AFE driver struct
+   owns the `Spi` object directly — the chain is a single bus master use,
+   no sharing needed. Move it into `acquisition_task` at spawn via the
+   task parameter (embassy task params are passed at spawn in main).
+3. Replace the placeholder frame assembly in `acquisition_task` with the
+   real sequence, in this exact order per tick:
+   a. `wakeup_chain` if first tick after boot or after an idle gap >
+      `IDLE_TIMEOUT_US` (track last-transaction timestamp).
+   b. Broadcast conversion start (ADCV with correct RD/CONT bits for
+      single-shot redundant-capable conversion — constants validated).
+   c. `Timer::after_micros(ADC_CONVERSION_TIME_US)` — blocking wait is
+      fine in Embassy since the timer yields.
+   d. Read all six cell groups (or RDCVALL if validated — check what the
+      existing chain read already uses and reuse it).
+   e. On fault-injection-free decode failure: increment a comm-error
+      counter; 3 consecutive failures → set frame validity flags so core
+      raises `AfeCommunication` — verify what the frame contract expects
+      for invalid data (`valid` bitmask or similar in the hal frame) and
+      use it exactly.
+   f. Populate `MeasurementFrame` cells + pack voltage; leave temperature
+      slots for 13c wiring, currents for 15c.
+4. `feature = "simulated-hardware"` Cargo feature on the firmware crate:
+   when enabled, acquisition uses the existing placeholder path. Host
+   `cargo check` compiles with it; target builds default to real. Add the
+   feature to `firmware/stm32g474/Cargo.toml` and document in README.
+5. isoSPI transceiver note: if the design routes through an ADBMS6822
+   (open question 4), the host SPI sequence is unchanged (transparent
+   bridge) but the transceiver needs its own config — extract XCVRMD
+   resistor-strapping facts from docs/adbms6821-adbms6822.pdf and record
+   as board hardware notes, not firmware code.
 
-#### 15c — ADC analog channels `[ ]`
+**Verification**: `cargo check` both feature configurations; logic-analyzer
+capture steps go into the board validation checklist (17c row already
+planned).
 
-1. Current sensor: configure ADC1_IN1 continuous sampling; ratiometric Hall
-   mapping `(mv - mv_zero) / mv_per_amp` with `(mv_zero, mv_per_amp)` in
-   board.rs constants; runtime calibration command captures mv_zero at
-   confirmed-zero current.
-2. Pack/link dividers: divider ratios documented in board.rs; measurement
-   scaling into the frame.
-3. Sanity cross-check: sum-of-cells vs pack-divider voltage divergence >
-   configurable threshold → `MeasurementInvalid` plausibility fault. This
-   cross-check belongs in core (`engine.rs` plausibility section) — add it
-   there with test `engine_flags_implausible_pack_sum_divergence`.
+#### 15c — ADC analog channels + plausibility cross-check `[ ]`
+
+1. `board.rs` constants block:
+   ```rust
+   pub const CURRENT_ZERO_MV: u32 = 2500;   // ratiometric Hall midpoint — calibrate at runtime
+   pub const CURRENT_MV_PER_AMP: u32 = 20;  // sensor-dependent — USER must confirm sensor part number
+   pub const PACK_DIVIDER_RATIO_X1000: u32 = /* e.g. 33_000 for 33:1 — TBD by hardware */;
+   pub const LINK_DIVIDER_RATIO_X1000: u32 = /* TBD */;
+   ```
+2. ADC setup: embassy ADC1 with three channels sampled in sequence each
+   acquisition tick; blocking-mode ADC reads are acceptable at BMS rates
+   (document sampling-time choice vs input impedance — HV dividers are
+   high-impedance and need max sampling time; record the choice).
+3. Scaling math in a pure function placed in a new
+   `firmware/stm32g474/src/firmware/scaling.rs` so it is host-testable
+   (the firmware crate compiles for host? — check: if not, put the pure
+   scaling math in `crates/bms-hal` or a new tiny `crates/bms-scaling` so
+   `cargo test` covers it; **prefer the hal crate** since it is already a
+   workspace dependency):
+   ```rust
+   pub fn hall_current_ma(adc_mv: u32, zero_mv: u32, mv_per_amp: u32) -> i32
+   pub fn divider_mv(adc_mv: u32, ratio_x1000: u32) -> i32
+   ```
+   Tests: `hall_current_bipolar_around_zero`, `divider_scales_exact_ratio`,
+   saturation behavior at rail voltages.
+4. Runtime zero calibration: first 500 ms after boot with contactors
+   confirmed open (zero current guaranteed) averages the current channel
+   into a runtime zero offset; store in RAM only (NVM storage of zero
+   calibration is a future refinement — note it).
+5. **Core plausibility cross-check** (this part is core, not firmware):
+   in engine.rs measurement validation path, add
+   `sum_vs_pack_divergence_mv` computation: `|sum(cells) - pack_voltage|`
+   over a configurable threshold (default 2% of nominal, added to
+   ProtectionConfig as `pack_sum_divergence_percent: u32` with default)
+   persisting past the measurement-invalid debounce →
+   `FaultKind::MeasurementInvalid`. Verify MeasurementInvalid is the right
+   kind vs adding a dedicated `PackVoltageMismatch` — **decision rule**:
+   if the existing kind already carries a describe() string that fits,
+   reuse; otherwise add a new variant + DTC code 0x11 and update the
+   describe table. Test: `engine_flags_implausible_pack_sum_divergence`
+   — sim rig with cell-sum 10% below pack reading → fault latched.
 
 #### 15d — Digital inputs `[ ]`
 
-1. HVIL loop input → `MeasurementFrame.hvil_closed`.
-2. Isolation monitor status (Bender/EV equivalent: PWM or simple fault-pin
-   depending on hardware — needs pinout) → frame isolation fields.
-3. Contactor feedback inputs PB0/PB1 → `ContactorFeedback` struct already
-   consumed by the sequencer.
+1. `board.rs` input pin constructors for HVIL (PB12), isolation fault
+   (PB13), contactor aux (PB14/PB15/PA8) using embassy `Input` with
+   documented pull configuration: HVIL loop = pull-up (loop closure pulls
+   low — typical) or per actual hardware; **mark each pull choice as
+   assumption until 15a resolves**.
+2. Acquisition task reads each tick into the frame: `hvil_closed`,
+   isolation fields per the hal frame definition (read the hal frame
+   struct first and map exactly).
+3. Debounce: HVIL/isolation are wired straight into the engine — check
+   whether core already debounces digital inputs through the fault
+   manager's debounce logic (it should: HVIL/isolation are fault kinds
+   with debounce); if yes, firmware passes raw levels every tick and
+   documents that debouncing is a core responsibility.
+4. Contactor aux feedback: sampled into `ContactorFeedback` and passed to
+   the sequencer — check the existing contactor task: it already consumes
+   feedback for welded detection; wire the real pins in place of the
+   placeholder reads.
 
-**Effort**: one to two sessions compilable; validation needs hardware.
-
----
+**Gate for item 15 overall**: target check+release build green with and
+without `simulated-hardware`; README hardware-validation notes updated.
 
 ### Item 16 — STM32 system services `[~]` — most done, wiring remains
 
-Completed: multi-task watchdog (5 bits), CAN command decode into engine,
-schedule-driven telemetry TX, coil pull-in/hold PWM, flash NVM module,
-defmt wiring.
+Completed: multi-task watchdog (5 bits: acquisition/protection/contactor/
+can_tx/can_rx, IWDG fed only when all check in within the window), CAN
+command decode into the engine channel, schedule-driven telemetry TX,
+coil pull-in/hold PWM state machine, `FlashNvm` flash module over the last
+two flash pages, defmt + defmt-rtt wired.
 
-#### 16a — Persistence task wiring `[ ]` — small, compilable
+#### 16a — Persistence task wiring `[ ]` — half session, compilable
 
-**Current state**: `persistence_task` in main.rs is a stub 60 s loop with a
-NOTE comment — flash peripheral hand-off is not wired.
+**Current state**: `persistence_task` in main.rs is a stub 60 s loop with
+a NOTE comment — flash peripheral hand-off is not wired.
 
-**Steps**:
+**Micro-steps in order**:
 
-1. Pass `p.FLASH` into the task at spawn; construct `FlashNvm` inside.
-2. Subscribe to the engine's persistence-dirty signal: add a
-   `Signal<CriticalSectionRawMutex, ()>` or watch channel the engine task
-   sets when `engine.persistence_dirty()` becomes true.
-3. On dirty: `engine.export_persistent()` → `FlashNvm.write_slot` with the
-   record encoding, using `select_newest` slot rotation. Throttle normal
-   writes to ≤ 1/60 s; bypass throttle when a fault just latched.
-4. Boot path: before first engine tick, `FlashNvm.read_latest` →
-   `engine.import_persistent()`; log via defmt whether state was restored
-   or defaulted.
-5. Erase-count instrumentation: increment a counter in RAM, expose through
-   defmt on boot — wear analysis needs real numbers later.
+1. Pass `p.FLASH` into the task at spawn time (embassy task parameters —
+   follow how other peripherals are already passed; if the flash type is
+   not `'static`-safe to move, use the documented embassy pattern of
+   constructing the flash driver inside the task from the moved peripheral
+   object).
+2. Construct `FlashNvm` inside the task body; verify the existing module's
+   page-address constants against the STM32G474RE flash layout: 512 KiB,
+   2 KiB pages (bank mode dependent — **extract exact page size and dual-
+   bank behavior from the STM32G474 reference manual, document acquisition
+   in section 6; if dual-bank 128-page mode: slots are the last page of
+   each bank or the final two pages of the linear space — decide and
+   document**). Constants must live in board.rs as `NVM_SLOT_A_ADDR`/
+   `NVM_SLOT_B_ADDR` with a static assert they are page-aligned and inside
+   flash.
+3. Dirty signaling: the engine task and persistence task are separate
+   Embassy tasks — add `static PERSIST_DIRTY: Signal<CriticalSectionRawMutex,
+   ()> = Signal::new();` (embassy sync primitives already in use — check
+   imports and follow existing patterns). Engine task calls
+   `PERSIST_DIRTY.signal(())` when `output.persistence_dirty` is observed.
+4. Persistence task loop:
+   ```
+   loop {
+       PERSIST_DIRTY.wait().await  OR  60 s timeout, whichever first
+       if engine-shared-state dirty or timeout-and-dirty:
+           generation += 1
+           record = encode_record(engine.export_persistent_state(generation))
+           FlashNvm::write_slot(record)   // erase-then-write, alternating slots
+   }
+   ```
+   Shared engine access across tasks: document the chosen mechanism —
+   simplest correct: the engine task itself performs the write hand-off
+   by sending the encoded 32-byte record through a `Channel` (embassy
+   `Channel` with capacity 2, `TrySend` drop-oldest policy is fine — a
+   newer dirty event will retrigger). Prefer the channel design over
+   shared mutable state.
+5. Fault-latch bypass: freeze-frame-relevant events must persist without
+   waiting for throttle — the channel send already implies immediacy;
+   document that the 60 s throttle applies only to the periodic
+   SoC-drift write, not event writes. Implement throttle as: after any
+   write, ignore timeout-triggered writes for 60 s but never ignore
+   channel messages.
+6. Boot path: before the first engine tick in the engine task:
+   `FlashNvm::read_latest()` → `select_newest` on both slots → if Some,
+   `engine.import_persistent_state()` and defmt-info "restored generation
+   {} soc {:?}" else defmt-info "no valid persistent state, cold start".
+   **Ordering constraint**: flash must be readable before engine start —
+   construct the boot-read FlashNvm in main before spawning tasks (read
+   is safe pre-spawn), pass the decoded `Option<PersistentState>` into
+   the engine task as a parameter instead of sharing the flash object.
+   Then the write path owns flash exclusively afterward.
+7. Erase-count instrumentation: `static NVM_WRITE_COUNT: AtomicU32`;
+   increment per write; defmt the value at boot (read-back is RAM-only —
+   true wear analysis needs it persisted, which would itself cost wear;
+   document the deliberate decision not to persist it in this iteration).
 
-**Tests**: compile-only on target; logic validation already covered by
-sim NVM tests. Acceptance: `cargo check` target clean, no `todo!()`/NOTE
-stubs left in the persistence path.
+**Verification**: `cargo check` + `cargo build --release` on target; no
+NOTE/todo stubs remaining in the persistence path — grep the file.
+Sim-side logic already covered by `crates/bms-sim` NVM tests; no new host
+tests needed. Commit.
 
-#### 16b — Sleep/wake implementation `[ ]` — partially [hw]
+#### 16b — Sleep/wake implementation `[ ]` — one session, partially [hw]
 
-1. Core already: `BmsCommand::RequestSleep` → `PackState::DeepSleep`;
-   verify wake command path returns to a sane state (check engine.rs —
-   add test `engine_wakes_from_deep_sleep_on_command`).
-2. Firmware entry sequence: stop CAN transceiver (standby pin if present),
-   send AFE chain sleep command — **extract exact sleep-entry command from
-   adbms6830b.pdf** (the 6830 enters sleep after tIDLE automatically; an
-   explicit command may not exist — document either way), disable AFE SPI.
-3. STOP2 entry with embassy: configure RTC wake timer + CAN RX wake (FDCAN
-   supports wake in STOP modes — verify in STM32G474 reference manual,
-   mark [hw] validation).
-4. Wake path: restore clocks, re-init peripherals, wake AFE chain, resume
-   normal acquisition. Document worst-case wake latency budget.
-5. Compile-gate everything; hardware validation goes into the board
-   checklist.
+1. **Core-side verification first** (pure software, do in this item):
+   confirm the DeepSleep transition table — read engine.rs DeepSleep
+   handling (line ~415) and write missing tests:
+   - `engine_wakes_from_deep_sleep_on_enable_command` — RequestSleep →
+     DeepSleep → RequestEnable → back through precharge into operational.
+   - `engine_ignores_charge_request_in_deep_sleep` or documents accepted
+     wake sources — decide the intended policy: valid wake commands are
+     RequestEnable and RequestCharge (charger detect); anything else is
+     ignored. Encode the decision as tests either way.
+   - `engine_zeroes_limits_and_opens_contactors_before_sleep` — the
+     sleep transition must sequence contactors open first; if it doesn't,
+     fix it (this is a safety property: never sleep with contactors
+     closed under load).
+2. **AFE chain sleep**: extract from adbms6830b.pdf how the chain enters
+   sleep — likely automatic after `IDLE_TIMEOUT_US` with no valid
+   commands; if an explicit sleep command exists, use it.
+   ```
+   pdftotext -layout docs/adbms6830b.pdf - | grep -n -i -B2 -A8 "sleep"
+   ```
+   Implement `pub fn prepare_chain_sleep()` in the driver if an explicit
+   sequence exists; otherwise acquisition simply stops transacting —
+   document which.
+3. **Firmware entry sequence** (new `sleep_task` or engine-task branch —
+   decide by reading how state is currently observed; prefer engine task
+   watching `PackState::DeepSleep`):
+   a. Confirm contactors open (wait for sequencer idle with timeout;
+      failure → stay awake and raise fault — never force-sleep with
+      welded hardware live).
+   b. Transmit final CAN shutdown frame (fast frame with state=DeepSleep)
+      then put FDCAN into sleep/standby mode.
+   c. Stop AFE transactions; if explicit chain sleep command exists, send.
+   d. Reconfigure wake sources before stopping clocks: charger-detect pin
+      as EXTI wake, FDCAN RX pin wake if supported in the target stop mode
+      — **STM32G474 reference manual needed: which stop mode retains
+      FDCAN wake; STOP2 vs STOP1 vs Standby trade-off (SRAM retention,
+      wake latency, consumption)**. Record the chosen mode + rationale in
+      board.rs comments.
+   e. Enter the stop mode via embassy/rcc or direct PAC register writes
+      where embassy lacks coverage — minimize `unsafe`; if PAC writes are
+      needed, isolate them in one small function with a safety comment.
+4. **Wake path**: on wake interrupt: restore clocks (embassy re-init or
+   HAL resume pattern — check what embassy-stm32 supports for stop-mode
+   resume; if nothing, document manual re-init ordering), re-init
+   peripherals in the same order as boot, wake AFE chain (`wakeup_chain`),
+   engine receives the wake command, acquisition resumes.
+5. Wake latency budget documentation: target < 100 ms from charger-detect
+   assertion to first protection-capable measurement tick; measure on
+   hardware later (checklist row).
 
-**Effort**: one session compilable.
+**Gate**: compile green both feature configurations; tests for the core
+parts; commit. Hardware validation deferred to checklist.
 
-#### 16c — Charger detect input `[ ]` — small
+#### 16c — Charger detect input `[ ]` — small, pinout-dependent piece marked
 
-1. Board input pin [user-pinout-dependent]; when asserted and pack is
-   idle/sleeping, engine receives `BmsCommand::RequestCharge` — verify the
-   command variant exists, add if missing.
-2. Debounce in firmware (100 ms), document in board.rs.
+1. `BmsCommand::RequestCharge` already exists in state.rs — no core
+   command work needed. Verify the engine actually acts on it (read the
+   command handling around engine.rs:380 — if RequestCharge has no
+   effect outside DeepSleep/Idle states, document behavior; add test
+   `engine_request_charge_enters_charging_when_idle`).
+2. Firmware: digital input pin (assignment pending 15a — use a
+   documented placeholder constant `CHARGER_DETECT_PIN` in board.rs so
+   the logic is complete and only the pin number changes later).
+3. Debounce in firmware: require 100 ms stable assertion before issuing
+   the command (simple counter in the acquisition or a dedicated small
+   task — prefer folding into acquisition tick to avoid task proliferation;
+   note that acquisition ticks at 100 ms makes "3 consecutive reads"
+   ≈ 300 ms — decide and document the actual tick rate first by reading
+   the acquisition task's timer).
+4. Edge case: charger-detect bouncing at connect/disconnect — debounce
+   both edges symmetrically; only the debounced level generates commands.
+5. Deassertion behavior: loss of charger-detect while charging →
+   `BmsCommand::RequestShutdown`? **Decision needed — document the
+   policy**: safest is: charging continues only while either detect is
+   asserted or explicit CAN charge command is active; loss of both →
+   controlled shutdown of the charge state. Encode as test
+   `engine_charge_stops_when_detect_lost`.
 
----
+**Gate**: compile + core tests green; commit.
 
 ### Item 17 — Validation tooling `[~]` — CI/probe-rs done, HIL remains
 
 Completed: `scripts/verify.sh` (full gate + memory budgets + 72-combo
-scenario sweep), probe-rs flashing docs in README, defmt wired.
+scenario sweep), probe-rs flashing docs in README, defmt wired
+(defmt/defmt-rtt in Cargo.toml, `info` imported in firmware).
 
-#### 17a — defmt trace coverage `[ ]` — small
+#### 17a — defmt trace coverage `[ ]` — small, compilable
 
-1. Add defmt traces at: fault latch (code + kind), state transitions,
-   freeze-frame capture, persistence write/restore, welded detection.
-   Check what exists — currently only `info` imported; audit and extend.
-2. Document RTT reading: `probe-rs run` vs `probe-rs attach` workflow in
-   README (partially done — verify).
+1. **Audit first**: `grep -n "defmt::\|info!\|warn!\|error!" firmware/stm32g474/src/main.rs` — catalog what is already traced. Current expectation: minimal or nothing beyond imports.
+2. Add traces at exactly these points (log level in parentheses):
+   - fault latch: code + FaultKind debug (error!)
+   - state transition: from → to (info!)
+   - freeze-frame capture: dtc code + frame index (info!)
+   - persistence: boot restore result with generation (info!),
+     each write with generation + slot (trace! or debug! — pick level by
+     write frequency: periodic writes are per-minute, so info! is fine)
+   - welded contactor detection (error!)
+   - watchdog: task-bit timeout identification before bite — this one is
+     tricky: IWDG bite resets without flush; document that the pre-bite
+     log is best-effort and the bite cause is recoverable post-reset only
+     via the reset-cause register (RCC CSR) — implement reset-cause readout
+     at boot and defmt it (info!) — check embassy API for reset reason.
+   - contactor coil transitions: pull-in start, hold-entry per contactor
+     (debug!)
+3. defmt encoding cost: use `{=u8}`/`{=u16}` specifiers for numerics to
+   keep string-table small; audit after implementation with
+   `cargo size` — memory budget in verify.sh must stay green.
+4. README verification: confirm the RTT read commands (`probe-rs run`
+   vs attach workflow) match what is actually implemented — update if the
+   documented commands reference features not present.
 
-#### 17b — HIL harness design `[ ]` — documentation + scaffold
+**Verification**: target build green + memory budget green; commit.
 
-1. Write design in `todos/hil-design.md` (working document, not git docs):
-   serial-CAN bridge vs second-STM32-as-CAN-peer comparison; replay format
-   for scenario frames (reuse `crates/bms-sim` scenario definitions by
-   exporting frame sequences as CSV/JSON); Virtual-HIL reference for
-   architecture.
-2. Scaffold: `scripts/hil/` directory with a host-side replay tool stub
-   (Rust bin in the workspace or Python script) that can stream a scenario
-   recording over serial/CAN — implementation can lag, but the interface
-   contract (frame format, timing discipline, sync messages) gets defined
-   now.
-3. Sim-side support: `bms record --scenario x --out frames.csv` emitting
-   the raw CAN-frame timeline the engine would have produced/consumed.
+#### 17b — HIL harness design + scaffold `[ ]` — one session, no hardware needed for the scaffold
 
-**Tests**: CSV format roundtrip unit test in sim crate.
+**Step 1 — design document** (`todos/hil-design.md`, working document):
 
-#### 17c — Board validation checklist `[ ]` — documentation
+Contents outline:
+1. Architecture comparison table: (a) host PC + serial-CAN bridge
+   (e.g. candle/slcan-class adapter) injecting frames to the real board,
+   (b) second STM32 as scripted CAN peer, (c) loopback bench with real
+   AFE hardware present. Recommend (a) for iteration speed + (c) for final
+   validation.
+2. Frame-replay format specification (this is the interface contract —
+   specify exactly):
 
-Create `todos/board-validation-checklist.md` modeled on Keelan-Reilly's
-matrix. Rows: pinout confirmed / AFE chain enumerated / cell sum vs divider
-cross-check / contactor feedback verified / welded-detection verified on
-bench / HVIL loop test / isolation monitor test / precharge timing measured
-with scope / pull-in-hold PWM thermal test / sleep-wake current measured /
-NVM power-loss-during-write test / watchdog bite test / CAN error recovery
-test / thermal test at max balancing. Columns: item, method, equipment,
-acceptance criterion, status, date, notes.
+   ```
+   # bms-hil replay format v1 — CSV, one frame per line
+   # timestamp_ms, direction, can_id_hex, dlc, data_hex
+   0,rx,1806E5F4,8,0000000000000000
+   100,tx,100,8,...
+   ```
 
----
+   Semantics: `rx` = frames the BMS-under-test receives (host injects),
+   `tx` = frames the BMS transmits (host captures and compares).
+   Comparison rule: exact match on id+data within ±20 ms timing window,
+   or documented tolerance per frame class.
+3. Scenario-to-replay generation: reuse `crates/bms-sim` scenario
+   definitions by instrumenting the sim loop to record both directions.
+4. Sync/start contract: host sends a start sentinel; DUT's boot frames
+   must appear within a bounded window.
+5. Failure reporting: mismatch report format (expected vs actual with
+   timestamps), exit codes for CI integration.
+
+**Step 2 — sim-side recording support** (pure software, implement now):
+
+1. `crates/bms-sim`: instrument the scenario runner to emit the CAN frame
+   timeline. Check what the engine output already exposes per tick (frame
+   schedule + encoded frames) — the recording is a transformation of what
+   the sim already computes.
+2. CLI: `bms record --scenario <name> --out frames.csv` writing the v1
+   format; include a header comment line with format version.
+3. Unit test: `record_format_roundtrip` — write then parse a small CSV,
+   assert frame equality; parser lives in sim crate so the HIL tool can
+   reuse it.
+
+**Step 3 — host replay tool scaffold** (`scripts/hil/`):
+
+1. `scripts/hil/replay.py` or a small Rust bin target — decide by
+   dependencies: Python with python-can is the path of least resistance
+   for slcan adapters; document the choice + install steps.
+2. Scaffold scope: argument parsing, CSV loading via the shared format,
+   adapter-open failure handling, dry-run mode (`--dry-run` prints the
+   schedule without hardware). Real-time injection loop can be minimal
+   for the scaffold — mark sections with TODO + link to design doc.
+   (Implementation completing the injector can lag behind board bring-up.)
+3. CI note: scaffold is excluded from verify.sh; a `--dry-run` smoke test
+   may be added once stable.
+
+**Gate**: CSV roundtrip test green in `cargo test`; commit design doc +
+sim support + scaffold separately or as one commit.
+
+#### 17c — Board validation checklist `[ ]` — documentation, small
+
+Create `todos/board-validation-checklist.md` with exactly this table
+structure (item / method / equipment / acceptance criterion / status /
+date / notes) and these rows:
+
+| # | Item | Method summary | Acceptance criterion |
+|---|---|---|---|
+| 1 | Pinout confirmed against schematic | visual + continuity | every board.rs pin matches schematic net |
+| 2 | AFE chain enumerated | logic analyzer on SPI | correct device count, valid PEC on all reads |
+| 3 | Cell-sum vs pack-divider cross-check | bench supply + meter | divergence within 1% after calibration |
+| 4 | Contactor feedback verified | manual actuation | aux state matches commanded state in all 8 combinations |
+| 5 | Welded detection on bench | short aux contact across | welded DTC latches, contactor never re-closes |
+| 6 | HVIL loop test | open the loop at each connector | HVIL fault within debounce window |
+| 7 | Isolation monitor test | IMD test resistor | fault propagates, correct severity action |
+| 8 | Precharge timing | scope on link voltage | reaches threshold within window, overlap timing per config |
+| 9 | Pull-in/hold coil thermal | thermal camera / thermocouple | coil temp stable at hold duty over 30 min |
+| 10 | Sleep/wake current | µA-meter | sleep draw within budget (set budget first) |
+| 11 | NVM power-loss-during-write | power cycling rig ×100 cycles | newest valid generation always recovered |
+| 12 | Watchdog bite | hang one task deliberately | reset within timeout window, reset-cause logged |
+| 13 | CAN error recovery | bus-off injection | recovery without reset, frames resume |
+| 14 | Thermal test at max balancing | all-cells balancing 30 min | temps within limits, no false faults |
+| 15 | Charge end-to-end with real charger | Elcon or bench supply | taper detection, termination, no nuisance faults |
+
+Plus a header noting: execution order roughly as listed, items 1-8 gate
+first power-on with real cells, and every row gets dated evidence (scope
+captures/photos) filed with the row.
 
 ### Item 18 — Final safety review and closeout `[ ]` — execute last
 
-**File targets**: review notes in `todos/safety-review.md`.
+**File targets**: review notes in `todos/safety-review.md` — create with
+the section structure below and fill in evidence as each step completes.
+Every claim in the review must carry a file:line citation or command
+output paste; unverifiable claims are review findings, not notes.
 
-1. **Fault-path walk**: every `FaultKind` traced through detection →
-   debounce → severity action → contactor response → recovery, with file:line
-   citations recorded in the review notes. Faults to walk: CellOverVoltage,
-   CellUnderVoltage, Overtemperature, Undertemperature, DischargeOverCurrent,
-   ChargeOverCurrent, MeasurementInvalid, AfeCommunication, HvilOpen,
-   IsolationFault, PrechargeTimeout, WeldedContactor, ContactorFault
-   (verify this list against
-   `fault.rs` — it must be exhaustive).
-2. **Panic audit**: `grep -rn "unwrap()\|expect(\|panic!\|unreachable!\|todo!\|unimplemented!" crates/ drivers/` excluding `#[cfg(test)]` — every hit justified or removed; record justification in review notes.
-3. **Unsafe audit**: target zero in core/drivers; firmware `unsafe` only
-   where embassy requires. Record count.
-4. **License review table**: every external reference consulted during
-   implementation with license status and what was used (facts only vs
-   code). Bruin/PowerStat/IvanLi-CN/g474-bms clones in /tmp were
-   facts-only — record that.
-5. **README honesty pass**: every feature not yet validated on hardware
-   explicitly marked `[unvalidated on hardware]`.
-6. **Final gate**: `scripts/verify.sh` plus a manual 24-hour sim soak run
-   (`--duration` long-run on discharge/charge scenarios, watching for
-   numerical drift in estimators).
-7. Update this plan's checkboxes; archive session notes.
+**Step 1 — fault-path walk** (the core safety evidence):
+
+For each of the 16 `FaultKind` variants (codes 0–15): CellOverVoltage,
+CellUnderVoltage, PackOverVoltage, PackUnderVoltage, ChargeOverCurrent,
+DischargeOverCurrent, Overtemperature, Undertemperature, CellImbalance,
+MeasurementInvalid, AfeCommunication, HvilOpen, IsolationFault,
+PrechargeTimeout, WeldedContactor, ContactorFault — trace and record the
+five links with file:line citations:
+
+1. detection: where raw measurements become a fault candidate (which file,
+   which comparison)
+2. debounce: which counter/window applies, configured values
+3. severity action: staged/current-limit/open decision path
+4. contactor response: exact sequencer behavior for this fault
+5. recovery: clear conditions, hysteresis, latch persistence
+
+Format per fault: five bullets with citations. Any fault where a link is
+missing or wrong is a **finding** — findings get fixed before the review
+closes, each with its own commit. Explicitly verify: faults detected only
+in core (not sim-injected) have scenario coverage or a documented reason
+they cannot be sim-tested.
+
+**Step 2 — panic audit**:
+
+```
+grep -rn "unwrap()\|expect(\|panic!\|unreachable!\|todo!\|unimplemented!" \
+  crates/ drivers/ --include="*.rs" | grep -v "#\[cfg(test)\]" | grep -v "tests.rs"
+```
+
+(adjust exclusion: test modules inside non-test files need manual review —
+grep context around each hit). Every hit gets one of: justified in the
+review notes with reasoning (e.g. infallible by construction with the
+invariant stated), or replaced with error handling. Target: zero
+unjustified hits. Firmware crate gets the same audit with awareness that
+some embedded-hal patterns require unwrap-adjacent handling — document
+each.
+
+**Step 3 — unsafe audit**:
+
+```
+grep -rn "unsafe" crates/ drivers/ --include="*.rs" | grep -v test
+grep -rn "unsafe" firmware/ --include="*.rs"
+```
+
+Target zero in core/drivers/hal. Firmware: isolate to embassy-mandated or
+PAC-access points; each needs a `// SAFETY:` comment — grep that every
+`unsafe` block has one within 3 lines above. Record final counts.
+
+**Step 4 — license review table**:
+
+| Reference | License | What was used | Notes |
+|---|---|---|---|
+
+Rows: bruinformula/mk11-bms-mcu (ADI official driver vendored),
+PowerStat/LTC6802, IvanLi-CN/bq769x0-async-rs, ManchesterStingerMotorsports
+g474-bms, karlding/elcon-charger-dbc, collin80/bms, LibreSolar,
+vedderb/vesc_bms_fw, plus any reference consulted for items implemented
+after this plan revision. Fill license column by checking each repo's
+LICENSE file (fetch if needed). "What was used" must be one of: facts-only
+(register meanings/command values — safe), behavioral reference (design
+inspiration — safe), code-adjacent (requires license compatibility —
+scrutinize). Known-safe initial state: all driver validation was
+facts-only. Any GPL/copyleft contamination finding is a release blocker.
+
+**Step 5 — README honesty pass**:
+
+Every feature claim in README gets marked `[validated in simulation]` or
+`[validated on hardware]` or `[unvalidated]`. Nothing hardware-validated
+may appear without board-checklist evidence. Specifically audit: driver
+"support" claims, timing claims, accuracy claims, "production-ready"
+language — remove or qualify all of it.
+
+**Step 6 — final numerical soak**:
+
+1. `./scripts/verify.sh` full green.
+2. Long-run soak: `cargo run --release -- run --scenario discharge
+   --duration <longest supported>` and same for charge — check for:
+   SoC monotonicity violations, estimator drift vs sim truth (the sim
+   knows ground truth — expose it in verbose output if not already),
+   fixed-point saturation warnings, throughput counter overflow behavior
+   at high cycle counts (u32 mAh wraps at ~4.3M mAh·1000? compute the
+   actual wrap point from the types used and document expected lifetime
+   margin — if insufficient for pack lifetime, widen the type before
+   closeout; this is a real finding class, check `accumulated_*_mah` type).
+3. Record soak duration + final divergence numbers in the review notes.
+
+**Step 7 — closeout**:
+
+Update every checkbox in this plan to final state; update section 8 table;
+write the final summary section at the top of safety-review.md with
+go/no-go per subsystem; archive session notes into `todos/archive/` if
+the todos directory has grown session scratch files.
 
 ---
 
@@ -823,8 +1549,9 @@ would fail or pass corrupt data; pack voltage scaling wrong on BQ.
 ## 9. Open questions for the user
 
 1. **Board pinout** (item 15a): what is the actual pin assignment? The
-   draft table in `firmware/board.rs` has at least one known conflict
-   (contactor PWM vs SPI/feedback pins) that needs real hardware input.
+   draft table in `firmware/board.rs` carries the PA5 LED-vs-SPI conflict
+   note plus unassigned charger-detect and contactor-PWM timer channels —
+   all need real hardware input.
 2. **LTC6803** (5x-b): does any hardware variant use LTC6803? The PDFs in
    docs/ suggest maybe, but no driver exists or is planned otherwise.
 3. **TI datasheets** (5x-f): obtain BQ769x0 PDFs or accept
