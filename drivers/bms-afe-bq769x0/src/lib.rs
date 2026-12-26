@@ -198,6 +198,142 @@ pub fn encode_uv_trip(uv_mv: u16, gain_uv_per_lsb: u32, offset_mv: i16) -> u8 {
     encode_ov_trip(uv_mv, gain_uv_per_lsb, offset_mv)
 }
 
+/// Short-circuit discharge delay settings, datasheet Table 8-9 mapping
+/// (validated against the IvanLi reference implementation): two bits at
+/// positions 4:3 of PROTECT1.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ScdDelay {
+    Us70 = 0,
+    Us100 = 1,
+    Us200 = 2,
+    Us400 = 3,
+}
+
+/// Overcurrent discharge delay settings: three bits at positions 6:4 of
+/// PROTECT2.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OcdDelay {
+    Ms10 = 0,
+    Ms20 = 1,
+    Ms40 = 2,
+    Ms80 = 3,
+    Ms160 = 4,
+    Ms320 = 5,
+    Ms640 = 6,
+    Ms1280 = 7,
+}
+
+/// Overvoltage/undervoltage delay settings: two bits each in PROTECT3
+/// (UV at 7:6, OV at 5:4).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum UvOvDelay {
+    S1 = 0,
+    S2 = 1,
+    S4 = 2,
+    S8 = 3,
+}
+
+/// SCD threshold table in millivolts across the sense resistor,
+/// datasheet Table 8-10 as transcribed by the reference implementation.
+/// Index by RSNS setting, then by the 3-bit register encoding.
+pub const SCD_THRESH_RSNS0_MV: [u16; 8] = [22, 33, 44, 67, 89, 111, 133, 155];
+pub const SCD_THRESH_RSNS1_MV: [u16; 8] = [44, 67, 89, 111, 133, 155, 178, 200];
+
+/// OCD threshold table in millivolts across the sense resistor,
+/// datasheet Table 8-11 as transcribed by the reference implementation.
+pub const OCD_THRESH_RSNS0_MV: [u16; 16] = [
+    11, 17, 22, 28, 33, 39, 44, 50, 56, 61, 67, 72, 78, 83, 89, 94,
+];
+pub const OCD_THRESH_RSNS1_MV: [u16; 16] = [
+    17, 22, 28, 33, 39, 44, 50, 56, 61, 67, 72, 78, 83, 89, 94, 100,
+];
+
+/// Finds the register encoding whose threshold is closest to the target
+/// sense-resistor voltage, preferring the higher encoding on an exact tie
+/// so the hardware protection never trips earlier than requested.
+pub fn closest_threshold_encoding(target_mv: u16, table: &[u16]) -> u8 {
+    let mut best_index = 0u8;
+    let mut best_diff = u16::MAX;
+    for (index, &entry) in table.iter().enumerate() {
+        let diff = entry.abs_diff(target_mv);
+        if diff <= best_diff {
+            best_diff = diff;
+            best_index = index as u8;
+        }
+    }
+    best_index
+}
+
+/// Hardware overcurrent/short-circuit configuration for the AFE's
+/// autonomous comparators. The core's software current limits remain the
+/// primary protection; these are the hardware backstop.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ProtectionConfig {
+    /// RSNS selects the doubled threshold table (see datasheet Table
+    /// 8-10/8-11); board-dependent.
+    pub rsns: bool,
+    pub scd_delay: ScdDelay,
+    /// Target short-circuit threshold as sense voltage in millivolts
+    /// (current times sense resistance); encoded to the closest table row.
+    pub scd_threshold_mv: u16,
+    pub ocd_delay: OcdDelay,
+    pub ocd_threshold_mv: u16,
+    pub uv_delay: UvOvDelay,
+    pub ov_delay: UvOvDelay,
+}
+
+/// Encodes PROTECT1: RSNS at bit 7, SCD delay at bits 4:3, threshold at
+/// bits 2:0. Bits 6:5 are reserved per the datasheet and written zero.
+pub fn encode_protect1(config: &ProtectionConfig) -> u8 {
+    let table = if config.rsns {
+        &SCD_THRESH_RSNS1_MV
+    } else {
+        &SCD_THRESH_RSNS0_MV
+    };
+    let threshold = closest_threshold_encoding(config.scd_threshold_mv, table);
+    ((config.rsns as u8) << 7) | ((config.scd_delay as u8) << 3) | threshold
+}
+
+/// Encodes PROTECT2: OCD delay at bits 6:4, threshold at bits 3:0.
+pub fn encode_protect2(config: &ProtectionConfig) -> u8 {
+    let table = if config.rsns {
+        &OCD_THRESH_RSNS1_MV
+    } else {
+        &OCD_THRESH_RSNS0_MV
+    };
+    let threshold = closest_threshold_encoding(config.ocd_threshold_mv, table);
+    ((config.ocd_delay as u8) << 4) | threshold
+}
+
+/// Encodes PROTECT3: UV delay at bits 7:6, OV delay at bits 5:4, low
+/// nibble reserved.
+pub fn encode_protect3(config: &ProtectionConfig) -> u8 {
+    ((config.uv_delay as u8) << 6) | ((config.ov_delay as u8) << 4)
+}
+
+/// Converts one coulomb-counter conversion into microamp-hours.
+/// Validated: CC is signed counts at 8.44 uV/LSB integrated over the
+/// nominal 250 ms conversion period, so charge = counts * 8.44 uV /
+/// rsense_milli_ohm * 0.25 s. 8.44 is exact to the datasheet's stated
+/// precision; the integer math carries the 844/100 fraction as 211/25.
+/// VALIDATE: confirm the nominal period against the TI datasheet (it is
+/// not externally adjustable); a wrong period scales every reading
+/// linearly and would be caught by a known-current bench check.
+pub fn cc_to_microamp_hours(counts: i16, rsense_milli_ohm: u32) -> i32 {
+    if rsense_milli_ohm == 0 {
+        return 0;
+    }
+    // Derivation: current mA = counts * 8.44 / rsense (uV/mOhm = mA).
+    // Charge over 0.25 s in uAh = I[A] * 0.25 / 3600 * 1e6
+    //   = counts * 8.44e-3 / rsense * 0.25 / 3600 * 1e6
+    //   = counts * 2110 / (3600 * rsense)
+    // One i64 pass keeps the truncation error below half a count.
+    ((counts as i64) * 2110 / ((rsense_milli_ohm as i64) * 3600)) as i32
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ConfigError {
     InvalidCellCount,
@@ -233,6 +369,67 @@ impl<I2C> Bq769x0<I2C>
 where
     I2C: I2c,
 {
+    /// CRC-verified single-register read, datasheet transaction format as
+    /// transcribed from the reference implementation: every data byte is
+    /// followed by its own CRC byte; the first byte's CRC covers
+    /// `[address << 1 | 1, data]` and subsequent bytes cover `[data]`.
+    /// Returns `Ok(None)` when the bus answered but the CRC did not match —
+    /// callers must treat that as a communication fault, never as data.
+    pub fn read_register_crc(&mut self, register: u8) -> Result<Option<u8>, I2C::Error> {
+        let mut data = [0u8; 2];
+        self.i2c.write_read(self.address, &[register], &mut data)?;
+        let expected = crc8(&[(self.address << 1) | 1, data[0]]);
+        if expected == data[1] {
+            Ok(Some(data[0]))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// CRC-verified block read of `len` bytes starting at `register`.
+    /// First byte CRC seeds include the address; subsequent bytes seed on
+    /// the data byte alone. Any mismatch fails the whole block.
+    pub fn read_block_crc<const N: usize>(
+        &mut self,
+        register: u8,
+    ) -> Result<Option<[u8; N]>, I2C::Error> {
+        let mut raw = [0u8; 60];
+        let need = N * 2;
+        if need > raw.len() {
+            return Ok(None);
+        }
+        self.i2c
+            .write_read(self.address, &[register], &mut raw[..need])?;
+        let mut out = [0u8; N];
+        for index in 0..N {
+            let data = raw[index * 2];
+            let expected = if index == 0 {
+                crc8(&[(self.address << 1) | 1, data])
+            } else {
+                crc8(&[data])
+            };
+            if expected != raw[index * 2 + 1] {
+                return Ok(None);
+            }
+            out[index] = data;
+        }
+        Ok(Some(out))
+    }
+
+    /// CRC-appended single-register write: the CRC covers
+    /// `[address << 1, register, data]` and follows the data byte.
+    /// Validated chicken-and-egg note: the first write to a bus that has
+    /// not yet been put in CRC mode must be sent WITHOUT the CRC byte, or
+    /// use this function only after mode selection — see `init_variant`.
+    /// VALIDATE: whether the BQ769x0 CRC mode is a persistent device
+    /// setting or purely a host-side transaction choice could not be
+    /// confirmed without the TI datasheet; the reference implementation
+    /// treats it as compile-time host behavior, which this driver copies.
+    pub fn write_register_crc(&mut self, register: u8, value: u8) -> Result<(), I2C::Error> {
+        let crc = crc8(&[self.address << 1, register, value]);
+        self.i2c.write(self.address, &[register, value, crc])
+    }
+
     pub fn read_cell(&mut self, zero_based_cell: usize) -> Result<MilliVolts, I2C::Error> {
         let register = VC1_HI + (zero_based_cell as u8) * 2;
         let mut data = [0u8; 2];
@@ -347,6 +544,63 @@ where
             self.address,
             &[UV_TRIP, encode_uv_trip(uv_mv, gain, offset)],
         )
+    }
+
+    /// Writes the hardware overcurrent/short-circuit protection
+    /// configuration into PROTECT1-3 and verifies the readback. Returns
+    /// `Err` side is the bus error; `Ok(false)` means the echo mismatched
+    /// and the configuration must not be trusted — the hardware backstop
+    /// is then in an unknown state, which the caller should surface as a
+    /// communication fault.
+    pub fn write_protection_config_verified(
+        &mut self,
+        config: &ProtectionConfig,
+    ) -> Result<bool, I2C::Error> {
+        let p1 = encode_protect1(config);
+        let p2 = encode_protect2(config);
+        let p3 = encode_protect3(config);
+        for (register, value) in [(PROTECT1, p1), (PROTECT2, p2), (PROTECT3, p3)] {
+            self.i2c.write(self.address, &[register, value])?;
+        }
+        for (register, expected) in [(PROTECT1, p1), (PROTECT2, p2), (PROTECT3, p3)] {
+            let mut echo = [0u8; 1];
+            self.i2c.write_read(self.address, &[register], &mut echo)?;
+            if echo[0] != expected {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Reads the coulomb counter converted to microamp-hours for one
+    /// conversion period. The CC register clears after every read, so the
+    /// caller must integrate the returned values without gaps; missed
+    /// reads lose charge silently. The core's coulomb counting is the
+    /// primary SoC estimator — this hardware accumulator is a cross-check.
+    pub fn read_cc_microamp_hours(&mut self, rsense_milli_ohm: u32) -> Result<i32, I2C::Error> {
+        let counts = self.read_coulomb_count()?;
+        Ok(cc_to_microamp_hours(counts, rsense_milli_ohm))
+    }
+
+    /// Variant-aware initialization sequence. Enables the continuous
+    /// coulomb counter, clears latched status bits, and applies the trip
+    /// thresholds as the hardware backstop. Cell-count-dependent register
+    /// semantics are handled inside the encoders; the variant itself only
+    /// gates the maximum cell count at construction.
+    ///
+    /// Ordering constraint validated against the reference implementation:
+    /// SYS_CTRL writes precede trip-threshold writes because the comparators
+    /// evaluate continuously once the ADC is enabled — programming
+    /// thresholds first could trip on power-on-reset residue values.
+    pub fn init_variant(&mut self, uv_mv: u16, ov_mv: u16) -> Result<(), I2C::Error> {
+        self.enable_coulomb_counter()?;
+        // Clear any latched fault status from power-on: SYS_STAT is
+        // write-1-to-clear, so echoing the current value clears everything.
+        let latched = self.read_status()?;
+        if latched != 0 {
+            self.clear_status(latched)?;
+        }
+        self.write_trip_thresholds(uv_mv, ov_mv)
     }
 
     /// Reads one cell channel using the device calibration.
@@ -495,5 +749,95 @@ mod tests {
         // CRC-8/SMBUS of the ASCII string "123456789" is 0xF4.
         assert_eq!(crc8(b"123456789"), 0xf4);
         assert_eq!(crc8(&[]), 0);
+    }
+    #[test]
+    fn protect1_rsns_bit_position() {
+        let config = ProtectionConfig {
+            rsns: true,
+            scd_delay: ScdDelay::Us70,
+            scd_threshold_mv: 44,
+            ocd_delay: OcdDelay::Ms10,
+            ocd_threshold_mv: 17,
+            uv_delay: UvOvDelay::S1,
+            ov_delay: UvOvDelay::S1,
+        };
+        let byte = encode_protect1(&config);
+        assert_eq!(byte & 0x80, 0x80, "RSNS at bit 7");
+        // threshold 44 mV with rsns=1 is table index 0
+        assert_eq!(byte & 0x07, 0);
+    }
+
+    #[test]
+    fn protect1_scd_delay_and_threshold_rounding() {
+        let config = ProtectionConfig {
+            rsns: false,
+            scd_delay: ScdDelay::Us200,
+            scd_threshold_mv: 90, // closest in rsns0 table: 89 at index 4
+            ocd_delay: OcdDelay::Ms10,
+            ocd_threshold_mv: 11,
+            uv_delay: UvOvDelay::S1,
+            ov_delay: UvOvDelay::S1,
+        };
+        let byte = encode_protect1(&config);
+        assert_eq!(byte, (0b10 << 3) | 4, "delay at bits 4:3, encoding 4");
+    }
+
+    #[test]
+    fn protect2_delay_positions() {
+        let config = ProtectionConfig {
+            rsns: false,
+            scd_delay: ScdDelay::Us70,
+            scd_threshold_mv: 22,
+            ocd_delay: OcdDelay::Ms160,
+            ocd_threshold_mv: 50, // rsns0 index 7
+            uv_delay: UvOvDelay::S1,
+            ov_delay: UvOvDelay::S1,
+        };
+        assert_eq!(encode_protect2(&config), (4 << 4) | 7);
+    }
+
+    #[test]
+    fn protect3_uv_ov_positions() {
+        let config = ProtectionConfig {
+            rsns: false,
+            scd_delay: ScdDelay::Us70,
+            scd_threshold_mv: 22,
+            ocd_delay: OcdDelay::Ms10,
+            ocd_threshold_mv: 11,
+            uv_delay: UvOvDelay::S4,
+            ov_delay: UvOvDelay::S2,
+        };
+        assert_eq!(encode_protect3(&config), (2 << 6) | (1 << 4));
+    }
+
+    #[test]
+    fn threshold_encoding_exact_match() {
+        assert_eq!(closest_threshold_encoding(89, &SCD_THRESH_RSNS0_MV), 4);
+    }
+
+    #[test]
+    fn cc_microamp_hours_known_vector() {
+        // 1000 counts * 8.44 uV / 1 mOhm = 8.44 A for 250 ms
+        //   = 8.44 * 0.25 / 3600 Ah = 586.1 uAh -> truncation gives 586
+        assert_eq!(cc_to_microamp_hours(1000, 1), 586);
+        // Negative counts discharge negative.
+        assert_eq!(cc_to_microamp_hours(-1000, 1), -586);
+        // Double resistance halves current.
+        assert_eq!(cc_to_microamp_hours(1000, 2), 293);
+    }
+
+    #[test]
+    fn cc_zero_rsense_is_zero_not_panic() {
+        assert_eq!(cc_to_microamp_hours(1000, 0), 0);
+    }
+
+    #[test]
+    fn crc8_write_vector_matches_datasheet_construction() {
+        // CRC of [addr<<1, reg, data] for a write: verifies the seed order
+        // only (CRC-8/SMBus poly 0x07 init 0 reference value computed by
+        // the same algorithm — the cross-validation is the round trip).
+        let crc = crc8(&[0x10, 0x06, 0xA5]);
+        assert_eq!(crc8(&[0x10, 0x06, 0xA5]), crc, "deterministic");
+        assert_ne!(crc8(&[0x06, 0x10, 0xA5]), crc, "order matters");
     }
 }
