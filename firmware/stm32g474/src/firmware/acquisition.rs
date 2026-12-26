@@ -3,7 +3,7 @@ use super::*;
 /// CAN identifiers live in `bms_core::telemetry::CanIdLayout` — the
 /// single shared definition so firmware and HIL recordings cannot
 /// diverge.
-
+///
 /// embedded-hal 1.0 `SpiDevice` adapter over the embassy blocking SPI
 /// plus a manually driven chip-select output. The ADBMS68xx driver is
 /// written against SpiDevice (transaction-scoped CS), while embassy's
@@ -294,6 +294,14 @@ pub(crate) async fn acquisition_task(args: AcquisitionTaskArgs) {
     let mut zero_cal = bms_hal::ZeroCalibration::new();
     let mut charger_detect = Debouncer::new();
     loop {
+        if ENTERING_STOP.load(Ordering::Acquire) {
+            // AFE transactions pause during stop entry/stop: this is what
+            // lets the chain self-sleep (no explicit sleep command exists,
+            // validated). Timer keeps the task alive cheaply — in STOP1
+            // this loop is frozen anyway because the MCU is stopped.
+            Timer::after_millis(100).await;
+            continue;
+        }
         sequence = sequence.wrapping_add(1);
         let raw_detect = false;
         if let Some(asserted) = charger_detect.update(raw_detect) {
@@ -327,6 +335,14 @@ pub(crate) async fn acquisition_task() {
     let mut sequence = 0u32;
     let mut charger_detect = Debouncer::new();
     loop {
+        if ENTERING_STOP.load(Ordering::Acquire) {
+            // AFE transactions pause during stop entry/stop: this is what
+            // lets the chain self-sleep (no explicit sleep command exists,
+            // validated). Timer keeps the task alive cheaply — in STOP1
+            // this loop is frozen anyway because the MCU is stopped.
+            Timer::after_millis(100).await;
+            continue;
+        }
         sequence = sequence.wrapping_add(1);
         // Placeholder raw level until the pin is wired (item 15); the
         // debounce and command path are exercised regardless.

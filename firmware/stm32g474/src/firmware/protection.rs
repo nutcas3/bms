@@ -28,6 +28,7 @@ pub(crate) async fn protection_task(restored: Option<bms_hal::PersistentState>) 
         }
         let state_before = engine.state();
         let output = engine.step(&frame, command, frame.timestamp);
+        ENGINE_STATE.store(output.state as u8, Ordering::Release);
         if output.state != state_before {
             info!(
                 "state {=u8} -> {=u8}",
@@ -70,27 +71,57 @@ pub(crate) async fn protection_task(restored: Option<bms_hal::PersistentState>) 
     }
 }
 
-/// Observes engine state transitions into DeepSleep and performs the
-/// compilable half of the sleep-entry sequence: the observable ordering
-/// contract. Actual stop-mode entry, EXTI wake-source configuration,
-/// and clock restoration are hardware-dependent PAC work marked [hw]
-/// in plan item 16b steps 3d-4. What this task guarantees already:
-/// shutdown frames are flushed before any stop entry would occur, and
-/// the AFE chain is left idle long enough to sleep on its own (there
-/// is no explicit chain-sleep command — validated, see board.rs).
+/// Executes the sleep-entry ordering contract and the stop-mode cycle.
 ///
-/// The final ordering contract on entry:
-///   1. contactors confirmed open (sequencer idle) — never sleep live
-///   2. balancing PWM masked off
-///   3. final CAN frame transmitted
-///   4. AFE transactions stop (chain self-sleeps within ~2 s)
-///   5. [hw] wake sources armed, clocks stopped
+/// The contract (plan item 16b step 3), enforced in order:
+///   1. engine observed in DeepSleep for a settling window — during which
+///      the contactor sequencer reaches idle-open and the balancing PWM
+///      is masked off by the core itself
+///   2. one more measurement/telemetry cycle so the final shutdown frame
+///      (state = DeepSleep) is actually transmitted before the bus goes
+///      quiet
+///   3. ENTERING_STOP set — the acquisition task pauses AFE transactions,
+///      and the chain self-sleeps within ~2 s (validated: no explicit
+///      chain-sleep command exists)
+///   4. STOP1 entry with charger-detect EXTI armed; wake restores clocks
+///      and execution resumes here
+///
+/// Never force-sleeps live: step 1's settling window double-acts as the
+/// welded-hardware guard — if the engine cannot reach or hold DeepSleep
+/// the window never completes and the supervisor simply keeps waiting.
 #[embassy_executor::task]
 pub(crate) async fn sleep_supervisor_task() {
+    const DEEP_SLEEP_DISCRIMINANT: u8 = bms_core::PackState::DeepSleep as u8;
+    /// Settling window: contactor sequencing (worst case precharge
+    /// backout ~1 s) plus margin, and long enough for the final
+    /// shutdown frame to hit the bus (slow frame period 1 s).
+    const SETTLE_MS: u64 = 2_500;
     loop {
-        // State observation wiring arrives with the real acquisition
-        // pipeline; the task exists so the ordering contract above is
-        // pinned in code rather than only in plan.md.
-        Timer::after_millis(1000).await;
+        let state = ENGINE_STATE.load(Ordering::Acquire);
+        if state != DEEP_SLEEP_DISCRIMINANT {
+            Timer::after_millis(200).await;
+            continue;
+        }
+        // Engine is in DeepSleep: hold the observation across the
+        // settling window. If the engine leaves DeepSleep (wake command
+        // arrived meanwhile), abort and restart observation.
+        let mut settled = 0u64;
+        let mut aborted = false;
+        while settled < SETTLE_MS {
+            Timer::after_millis(100).await;
+            if ENGINE_STATE.load(Ordering::Acquire) != DEEP_SLEEP_DISCRIMINANT {
+                aborted = true;
+                break;
+            }
+            settled += 100;
+        }
+        if aborted {
+            continue;
+        }
+        info!("deep sleep settled, entering stop1");
+        // The supervisor blocks in the stop call until a wake interrupt
+        // fires; clock restore happens inside before it returns.
+        sleep::sleep_until_wake();
+        info!("woke from stop1, resuming");
     }
 }

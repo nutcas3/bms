@@ -4,7 +4,7 @@ pub(crate) use bms_hal::{
     CellMeasurement, ContactorCommand, DeciCelsius, MeasurementFrame, Milliseconds,
 };
 pub(crate) use board::PeripheralRefs;
-pub(crate) use core::sync::atomic::{AtomicU32, Ordering};
+pub(crate) use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 pub(crate) use defmt::info;
 pub(crate) use defmt_rtt as _;
 pub(crate) use embassy_executor::Spawner;
@@ -24,6 +24,7 @@ pub(crate) mod contactor;
 pub(crate) mod input;
 pub(crate) mod nvm;
 pub(crate) mod protection;
+pub(crate) mod sleep;
 pub(crate) mod watchdog;
 
 pub(crate) use acquisition::*;
@@ -63,6 +64,16 @@ pub(crate) static PERSIST_RECORDS: Channel<
 /// persisting the counter would itself cost wear on every write, so
 /// true wear analysis reads the counter over the debug probe instead.
 pub(crate) static NVM_WRITE_COUNT: AtomicU32 = AtomicU32::new(0);
+
+/// Latest engine state published by the protection task as the `PackState`
+/// discriminant. Read by the sleep supervisor to observe DeepSleep entry.
+pub(crate) static ENGINE_STATE: AtomicU8 = AtomicU8::new(0);
+
+/// Set while the sleep supervisor is executing the stop-entry sequence.
+/// The acquisition task pauses AFE transactions while this is set, which
+/// is also what lets the AFE chain self-sleep (validated: no explicit
+/// chain-sleep command exists).
+pub(crate) static ENTERING_STOP: AtomicBool = AtomicBool::new(false);
 
 /// A queued CAN transmission produced from the engine's frame schedule.
 pub(crate) struct CanJob {

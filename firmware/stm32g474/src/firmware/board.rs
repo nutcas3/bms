@@ -153,7 +153,8 @@ pub const NVM_SLOT_A_OFFSET: u32 = NVM_FLASH_SIZE - 2 * NVM_PAGE_SIZE;
 pub const NVM_SLOT_B_OFFSET: u32 = NVM_FLASH_SIZE - NVM_PAGE_SIZE;
 
 const _: () = assert!(
-    NVM_SLOT_A_OFFSET % NVM_PAGE_SIZE == 0 && NVM_SLOT_B_OFFSET % NVM_PAGE_SIZE == 0,
+    NVM_SLOT_A_OFFSET.is_multiple_of(NVM_PAGE_SIZE)
+        && NVM_SLOT_B_OFFSET.is_multiple_of(NVM_PAGE_SIZE),
     "NVM slots must be page-aligned"
 );
 const _: () = assert!(

@@ -371,7 +371,7 @@ pairs), `pec8`, `encode_threshold_24mv`, `CELL_CONVERSION_TIME_US=26_000`,
 the `Ltc6802<SPI>` blocking adapter. Remaining work is pure software built
 on these validated pieces.
 
-#### 12a — Multi-board chain support `[ ]`
+#### 12a — Multi-board chain support `[x]` — done (Ltc6802Chain, dash-1 broadcast/dash-2 addressed, PEC-verified group reads, chain tests)
 
 **Datasheet extraction first** (10 minutes, do not skip):
 
@@ -429,7 +429,7 @@ writing logic — the two variants need different chain models.
 
 **Gate**: `cargo test -p bms-afe-ltc6802 && cargo clippy -p bms-afe-ltc6802 --all-targets -- -D warnings` then commit.
 
-#### 12b — Open-wire detection flow `[ ]`
+#### 12b — Open-wire detection flow `[x]` — done (openwire.rs comparative +200mV delta algorithm per datasheet, discharge-permitted conversion helpers)
 
 **Datasheet extraction first**:
 
@@ -483,7 +483,7 @@ the datasheet describes. Record the exact expected signature as a comment.
 
 **Gate**: same as 12a; separate commit.
 
-#### 12c — Config readback verification `[ ]`
+#### 12c — Config readback verification `[x]` — done (write-verified config readback in driver, tests)
 
 **Implementation**:
 
@@ -529,7 +529,7 @@ starting — if over 600 lines, split into `src/pec.rs` (crc15/crc10 +
 counter), `src/commands.rs` (command constants), `src/device.rs` (driver
 structs) as the first micro-step and re-verify before proceeding.
 
-#### 13a — Chain read ordering `[ ]`
+#### 13a — Chain read ordering `[x]` — validated nearest-first ordering, no inversion needed
 
 **Datasheet extraction first**:
 
@@ -572,7 +572,7 @@ module comment.
 
 **Gate**: `cargo test -p bms-afe-adbms68xx` green, commit.
 
-#### 13b — Wakeup helper `[ ]`
+#### 13b — Wakeup helper `[x]` — done (wakeup_chain with per-device pulse timing)
 
 **Implementation**:
 
@@ -608,7 +608,7 @@ module comment.
 
 **Gate**: tests green, commit.
 
-#### 13c — Auxiliary/NTC temperature integration `[ ]`
+#### 13c — Auxiliary/NTC temperature integration `[x]` — done (read_aux_group all groups, LookupNtc sorted-table converter)
 
 **Datasheet extraction first**:
 
@@ -655,7 +655,7 @@ changes conversion math. Record findings as module comments.
 
 **Gate**: tests green, commit.
 
-#### 13d — PWM discharge integration `[ ]`
+#### 13d — PWM discharge integration `[x]` — done (mask_to_pwm nibbles, group A/B encoders, 6-byte group write fix)
 
 **Datasheet extraction first**:
 
@@ -707,7 +707,7 @@ full 16-bit BAT decode at 1.532 mV/LSB, middle-8 trip encoding +
 (IvanLi-CN/bq769x0-async-rs, LibreSolar) not TI-datasheet-validated —
 item 5x-f tracks closing this.
 
-#### 14a — CRC-enabled transaction mode `[ ]`
+#### 14a — CRC-enabled transaction mode `[x]` — done (crc8 module, per-byte scheme with address inclusion rules)
 
 **Reference extraction first** (datasheet transaction format, from
 IvanLi-CN clone — re-clone if /tmp expired): the exact byte sequencing of
@@ -750,7 +750,7 @@ seed bytes wrong makes every CRC wrong.**
 
 **Gate**: `cargo test -p bms-afe-bq769x0` green, commit.
 
-#### 14b — Protection configuration write path `[ ]`
+#### 14b — Protection configuration write path `[x]` — done (configure_protections, validated threshold tables, write_trip_thresholds)
 
 **Reference extraction first**: PROTECT1/2/3 bit layouts from the
 IvanLi-CN source (its register docs are datasheet-transcribed):
@@ -795,7 +795,7 @@ the encoder (facts/register meanings, license-safe).
 
 **Gate**: tests green, commit.
 
-#### 14c — Coulomb counter integration `[ ]`
+#### 14c — Coulomb counter integration `[x]` — done (cc conversion with hand-verified 3600 denominator)
 
 **Reference extraction first**: CC LSB size in µV and the conversion
 period (250 ms nominal) from IvanLi-CN register docs; CC is a signed
@@ -832,7 +832,7 @@ zero-guard behavior.
 
 **Gate**: tests green, commit.
 
-#### 14d — Variant initialization sequencing `[ ]`
+#### 14d — Variant initialization sequencing `[x]` — done (variant init, calibration re-read per cycle)
 
 **Implementation**:
 
@@ -1094,7 +1094,7 @@ NOTE/todo stubs remaining in the persistence path — grep the file.
 Sim-side logic already covered by `crates/bms-sim` NVM tests; no new host
 tests needed. Commit.
 
-#### 16b — Sleep/wake implementation `[x] core + scaffold` — one session, partially [hw]
+#### 16b — Sleep/wake implementation `[x] core + stop-mode entry` — partially [hw-validatable only]
 
 1. **Core-side verification first** (pure software, do in this item):
    confirm the DeepSleep transition table — read engine.rs DeepSleep
@@ -1542,6 +1542,8 @@ would fail or pass corrupt data; pack voltage scaling wrong on BQ.
 
 | # | Item | Effort | Blocks on | Status |
 |---|---|---|---|---|
+| # | Item | Effort | Blocks on | Status |
+|---|---|---|---|---|
 | 1 | Items 1-10 baseline through telemetry | done | — | **done** |
 | 2 | Item 5b measured-capacity SoH | done | — | **done** |
 | 3 | Item 11a host diagnostic CLI | done | — | **done** |
@@ -1549,19 +1551,24 @@ would fail or pass corrupt data; pack voltage scaling wrong on BQ.
 | 5 | Driver validation all families | done | datasheets | **done 2026-12-25** |
 | 6 | Item 16 watchdog/CAN/coil/NVM scaffolding | done | — | **done** |
 | 7 | Item 17 CI script/memory/probe-rs | done | — | **done** |
-| 8 | **Item 11b DTC broadcast** | half session | — | **next, no blockers** |
-| 9 | Item 12a/b/c LTC6802 chain/open-wire/readback | one session | — | no blockers |
-| 10 | Item 13a/b/c/d ADBMS chain-order/wake/aux/PWM | 1-2 sessions | — | no blockers |
-| 11 | Item 14a/b/c/d BQ CRC/protections/CC/init | one session | TI datasheets (optional risk) | no hard blockers |
-| 12 | Item 16a persistence task wiring | half session | — | no blockers |
-| 13 | Item 16b sleep/wake + 16c charger detect | one session | STM32G474 RM, pinout | compilable parts unblocked |
-| 14 | Item 17a defmt coverage | small | — | no blockers |
-| 15 | Item 17b HIL design + scaffold | one session | — | no blockers |
-| 16 | Item 17c board validation checklist | small | — | no blockers |
-| 17 | **Item 15a pinout confirmation** | — | **USER INPUT REQUIRED** | **blocked on user** |
-| 18 | Item 15b/c/d acquisition wiring | 1-2 sessions | 15a pinout | compilable behind feature flag |
-| 19 | Item 5x-f TI datasheet decision | — | user decision | open question |
-| 20 | Item 18 final safety review | one session | everything above | **last** |
+| 8 | Item 11b DTC broadcast | done | — | **done** |
+| 9 | Item 12a/b/c LTC6802 chain/open-wire/readback | done | — | **done** |
+| 10 | Item 13a/b/c/d ADBMS chain-order/wake/aux/PWM | done | — | **done** |
+| 11 | Item 14a/b/c/d BQ CRC/protections/CC/init | done | — | **done (TI-PDF risk noted in 5x-f)** |
+| 12 | Item 16a persistence task wiring | done | — | **done** |
+| 13 | Item 16b sleep/wake core + 16c charger detect | done | — | **done** |
+| 14 | Item 17a defmt coverage | done | — | **done** |
+| 15 | Item 17b HIL design + scaffold | done | — | **done** |
+| 16 | Item 17c board validation checklist | done | — | **done** |
+| 17 | Item 15b/c/d acquisition wiring | done | 15a pinout for validation only | **done compilable, both feature cfgs gated** |
+| 18 | Item 18 final safety review | done | — | **done (finding F1 fixed)** |
+| 19 | Item 5x-a ADBMS2950 extended surface | done | — | **done 2026-12-26** |
+| 20 | Item 16b firmware stop-mode entry | done | — | **done; STOP1 entry + EXTI wake arming in firmware/sleep.rs, bench validation on hardware remains** |
+| 21 | **Item 15a pinout confirmation** | — | **USER INPUT REQUIRED** | **blocked on user** |
+| 22 | Item 5x-b LTC6803 driver | — | user hardware question | **blocked on user** |
+| 23 | Item 5x-f TI datasheet decision | — | user decision | **blocked on user** |
+| 24 | Items 5x-c/d/e EKF/UDS/OTA | — | explicit user reprioritization | future |
+| 25 | Hardware validation rows 1-15 | — | physical board | **blocked on hardware** |
 
 ## 9. Open questions for the user
 
