@@ -1298,3 +1298,51 @@ fn engine_zeroes_limits_and_opens_contactors_in_deep_sleep() {
         "DCL zeroed while asleep"
     );
 }
+
+#[test]
+fn engine_flags_implausible_pack_sum_divergence() {
+    let config = profiles::synthetic_test();
+    let trip_ms = config.protection.fault_trip_ms as u64;
+    let mut engine = BmsEngine::new(config).unwrap();
+    let mut now = 0u64;
+    // Cells sum to 4*3300 = 13200 mV but the independent pack divider
+    // reads 10% high — one of the two paths is lying.
+    let mut step = |now: u64| {
+        let mut f = frame(4, &[3_300; 4], now);
+        f.pack_voltage = Some(MilliVolts(14_520));
+        engine.step(&f, BmsCommand::None, Milliseconds(now))
+    };
+    // Before the debounce window the fault must not be latched yet.
+    step(now);
+    now += trip_ms / 2;
+    let mut last = step(now);
+    assert!(
+        !last.latched_faults.contains(FaultKind::MeasurementInvalid),
+        "divergence must debounce, not trip instantly"
+    );
+    // After the debounce window the divergence is persistent → latched.
+    now += trip_ms;
+    last = step(now);
+    assert!(
+        last.active_faults.contains(FaultKind::MeasurementInvalid)
+            || last.latched_faults.contains(FaultKind::MeasurementInvalid),
+        "persistent 10% divergence must raise MeasurementInvalid"
+    );
+}
+
+#[test]
+fn engine_accepts_matching_pack_sum() {
+    // The default test frame sets pack voltage equal to the cell sum, so
+    // the cross-check must stay silent — this guards against false trips
+    // in every other scenario.
+    let config = profiles::synthetic_test();
+    let mut engine = BmsEngine::new(config).unwrap();
+    for step in 0..30 {
+        let f = frame(4, &[3_300; 4], step * 10);
+        let out = engine.step(&f, BmsCommand::None, Milliseconds(step * 10));
+        assert!(
+            !out.active_faults.contains(FaultKind::MeasurementInvalid),
+            "consistent measurements must never trip the cross-check"
+        );
+    }
+}

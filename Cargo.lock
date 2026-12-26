@@ -130,6 +130,7 @@ dependencies = [
 name = "bms-firmware-stm32g474"
 version = "0.1.0"
 dependencies = [
+ "bms-afe-adbms68xx",
  "bms-core",
  "bms-hal",
  "cortex-m",
@@ -140,6 +141,7 @@ dependencies = [
  "embassy-stm32",
  "embassy-sync 0.9.0",
  "embassy-time",
+ "embedded-hal 1.0.0",
  "panic-probe",
 ]
 

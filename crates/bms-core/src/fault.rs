@@ -204,6 +204,24 @@ impl FaultManager {
                 present.insert(FaultKind::PackUnderVoltage);
             }
 
+            // Plausibility cross-check: the summed cell voltages and the
+            // independently measured pack voltage share no hardware, so a
+            // persistent divergence means one measurement path is lying.
+            // Only evaluated when the pack divider reading genuinely exists
+            // — the sum-fallback cannot diverge from itself. Percent is
+            // taken of the measured pack voltage rather than a nominal
+            // constant because the check must work across the full
+            // operating range, including a deeply discharged pack.
+            if let Some(pack_measured) = frame.pack_voltage {
+                let divergence = (stats.sum_cell_voltage.raw() - pack_measured.raw()).abs();
+                let tolerance = pack_measured.raw().abs() as i64
+                    * config.protection.pack_sum_divergence_percent as i64
+                    / 100;
+                if divergence as i64 > tolerance.max(500) {
+                    present.insert(FaultKind::MeasurementInvalid);
+                }
+            }
+
             if let Some(max_temp) = stats.max_temp
                 && max_temp >= config.protection.max_temp
             {

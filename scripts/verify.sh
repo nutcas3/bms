@@ -19,6 +19,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 echo "==> embedded check (thumbv7em-none-eabihf)"
 cargo check -p bms-firmware-stm32g474 --target thumbv7em-none-eabihf
+echo "==> embedded check, simulated-hardware feature"
+cargo check -p bms-firmware-stm32g474 --target thumbv7em-none-eabihf --features simulated-hardware
 
 echo "==> embedded release build"
 cargo build -p bms-firmware-stm32g474 --target thumbv7em-none-eabihf --release

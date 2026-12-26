@@ -39,7 +39,11 @@ pub struct ContactorPins {
 /// All board resources constructed in one place so the peripheral
 /// assignments stay auditable.
 pub struct Board {
-    pub led: Output<'static>,
+    /// The Nucleo user LED shares PA5 with SPI1 SCK — a documented pin
+    /// conflict. In real-hardware mode the SPI bus owns PA5 and the LED is
+    /// `None`; the production board must move the LED off PA5 or remap the
+    /// SPI bus. Simulated-hardware mode keeps the LED for bench debugging.
+    pub led: Option<Output<'static>>,
     pub contactors: ContactorPins,
 }
 
@@ -74,7 +78,7 @@ pub const LINK_DIVIDER: DividerScaling = DividerScaling {
 impl Board {
     pub fn new(p: PeripheralRefs) -> Self {
         Self {
-            led: Output::new(p.pa5, Level::Low, Speed::Low),
+            led: p.pa5.map(|pin| Output::new(pin, Level::Low, Speed::Low)),
             contactors: ContactorPins {
                 negative: Output::new(p.pb0, Level::Low, Speed::Low),
                 precharge: Output::new(p.pb1, Level::Low, Speed::Low),
@@ -87,22 +91,31 @@ impl Board {
 /// Peripheral references passed by value from `embassy_stm32::init`; using a
 /// struct keeps `Board::new` extensible without changing its signature shape.
 pub struct PeripheralRefs {
-    pub pa5: Peri<'static, peripherals::PA5>,
+    /// `None` in real-hardware mode, where SPI1 owns PA5.
+    pub pa5: Option<Peri<'static, peripherals::PA5>>,
     pub pb0: Peri<'static, peripherals::PB0>,
     pub pb1: Peri<'static, peripherals::PB1>,
     pub pb2: Peri<'static, peripherals::PB2>,
 }
 
 /// Converts a raw ADC millivolt reading into signed pack current.
+#[cfg(feature = "simulated-hardware")]
 pub fn scale_current(adc_mv: i32) -> bms_hal::MilliAmps {
-    let delta = adc_mv - CURRENT_SENSOR.zero_mv;
-    bms_hal::MilliAmps(delta * 1_000_000 / CURRENT_SENSOR.mv_per_amp_x1000)
+    bms_hal::MilliAmps(bms_hal::hall_current_ma(
+        adc_mv.max(0) as u32,
+        CURRENT_SENSOR.zero_mv.max(0) as u32,
+        CURRENT_SENSOR.mv_per_amp_x1000.max(0) as u32,
+    ))
 }
 
 /// Converts a raw ADC millivolt reading through a divider into the
 /// high-side voltage.
+#[cfg(feature = "simulated-hardware")]
 pub fn scale_high_voltage(adc_mv: i32, divider: &DividerScaling) -> bms_hal::MilliVolts {
-    bms_hal::MilliVolts(adc_mv * divider.ratio_x1000 as i32 / 1_000)
+    bms_hal::MilliVolts(bms_hal::divider_mv(
+        adc_mv.max(0) as u32,
+        divider.ratio_x1000,
+    ))
 }
 
 /// Contactor coil drive configuration. Contactors need full voltage to

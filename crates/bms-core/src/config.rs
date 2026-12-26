@@ -27,6 +27,12 @@ pub struct ProtectionConfig {
     /// Current magnitude below which contactors may be opened immediately
     /// without waiting for the soft-disconnect delay.
     pub safe_open_current: MilliAmps,
+    /// Maximum allowed divergence between the summed cell voltages and the
+    /// independently measured pack voltage, in percent of the nominal pack
+    /// voltage. The two measurement paths share no hardware, so a persistent
+    /// divergence means one of them is lying — treated as invalid
+    /// measurements since the core can no longer trust what it protects with.
+    pub pack_sum_divergence_percent: u32,
 }
 
 #[derive(Clone, Debug)]
