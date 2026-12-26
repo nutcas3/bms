@@ -67,6 +67,7 @@ fn base(
             charger_can_id: 0x1806E5F4,
             fast_frame_period_ms: 10,
             slow_frame_period_ms: 100,
+            dtc_id: 0xB000 + 0x40,
         },
     }
 }

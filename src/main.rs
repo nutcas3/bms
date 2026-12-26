@@ -123,5 +123,13 @@ fn main() {
             row.ccl_a,
             row.dcl_a,
         );
+        if let Some((code, occurrence, status)) = row.dtc {
+            // Sparse diagnostic broadcasts are printed as comment lines so
+            // CSV consumers can ignore anything starting with '#'.
+            println!(
+                "# dtc t={}ms code=0x{:04x} occurrence={} status=0x{:02x}",
+                row.time_ms, code, occurrence, status
+            );
+        }
     }
 }

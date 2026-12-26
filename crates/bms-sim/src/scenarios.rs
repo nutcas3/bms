@@ -41,6 +41,9 @@ pub struct SimulationRow {
     pub balancing_count: u8,
     pub ccl_a: f32,
     pub dcl_a: f32,
+    /// Newest diagnostic trouble code broadcast since the previous row, if
+    /// any: (dtc code, occurrence count, status bitmask).
+    pub dtc: Option<(u16, u16, u8)>,
 }
 
 pub fn profile_by_name(name: &str) -> Option<PackConfig> {
@@ -102,6 +105,9 @@ pub fn run_scenario_with_diagnostics(
     let mut afe = SimulatedAfe::new(pack);
     let mut engine = BmsEngine::new(config.clone()).expect("valid profile");
     let mut rows = Vec::new();
+    // DTC broadcasts are sparse edge events; capture them every step and
+    // flush into the next emitted row so sampling never loses one.
+    let mut pending_dtc: Option<(u16, u16, u8)> = None;
     for step in 0..steps {
         let now = step as u64 * dt_ms;
         let current = match scenario {
@@ -182,6 +188,9 @@ pub fn run_scenario_with_diagnostics(
         let output = engine.step(&frame, bms_command, Milliseconds(now));
         let command = output.contactor_command;
         let output_mask = output.balancing_mask.clone();
+        if output.newest_dtc.is_some() {
+            pending_dtc = output.newest_dtc;
+        }
 
         if step % 10 == 0 || step + 1 == steps {
             rows.push(SimulationRow {
@@ -202,6 +211,7 @@ pub fn run_scenario_with_diagnostics(
                 balancing_count: output.telemetry.balancing_count,
                 ccl_a: output.power_limits.charge.as_amps(),
                 dcl_a: output.power_limits.discharge.as_amps(),
+                dtc: pending_dtc.take(),
             });
         }
 

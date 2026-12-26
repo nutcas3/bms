@@ -72,6 +72,8 @@ pub struct TelemetryConfig {
     pub charger_can_id: u32,
     pub fast_frame_period_ms: u32,
     pub slow_frame_period_ms: u32,
+    /// CAN identifier for diagnostic trouble code broadcasts.
+    pub dtc_id: u32,
 }
 
 #[derive(Clone, Debug)]

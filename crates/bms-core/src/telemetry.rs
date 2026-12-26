@@ -98,6 +98,30 @@ pub fn encode_slow_frame(snapshot: &TelemetrySnapshot) -> [u8; 8] {
     ]
 }
 
+/// DTC frame status bit: the fault condition is currently active.
+pub const DTC_STATUS_ACTIVE: u8 = 0x01;
+/// DTC frame status bit: the fault has been latched by the fault manager.
+pub const DTC_STATUS_LATCHED: u8 = 0x02;
+/// DTC frame status bit: the fault condition has healed since latching.
+pub const DTC_STATUS_HEALED: u8 = 0x04;
+
+/// Encodes a diagnostic-trouble-code broadcast frame. Layout,
+/// little-endian: bytes 0-1 DTC code, bytes 2-3 occurrence count, byte 4
+/// status bitmask (DTC_STATUS_*), bytes 5-7 reserved zero so the
+/// failure-type byte of a future UDS-compatible 3-byte DTC stays free.
+pub fn encode_dtc_frame(code: u16, occurrence: u16, status: u8) -> [u8; 8] {
+    [
+        (code & 0xff) as u8,
+        (code >> 8) as u8,
+        (occurrence & 0xff) as u8,
+        (occurrence >> 8) as u8,
+        status,
+        0,
+        0,
+        0,
+    ]
+}
+
 /// Which frames are due for transmission in the current step.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct FrameSchedule {
@@ -106,6 +130,8 @@ pub struct FrameSchedule {
     /// Rotating index of the next cell to broadcast, if any is due.
     pub cell_index: Option<u8>,
     pub charger: bool,
+    /// A diagnostic trouble code broadcast is due this tick.
+    pub dtc: bool,
 }
 
 /// Deterministic fast/slow/cell-frame scheduler. The fast and slow periods
@@ -119,6 +145,7 @@ pub struct FrameScheduler {
     last_fast: Option<Milliseconds>,
     last_slow: Option<Milliseconds>,
     next_cell: u8,
+    dtc_pending: bool,
 }
 
 impl FrameScheduler {
@@ -130,7 +157,20 @@ impl FrameScheduler {
             last_fast: None,
             last_slow: None,
             next_cell: 0,
+            dtc_pending: false,
         }
+    }
+
+    /// Flags that a diagnostic trouble code should be broadcast at the
+    /// next slow-frame boundary. The broadcast is an edge, not a level:
+    /// once emitted the pending flag clears and a new event must re-raise
+    /// it, so a persistent fault does not spam the bus.
+    pub fn set_dtc_pending(&mut self, pending: bool) {
+        self.dtc_pending = pending;
+    }
+
+    pub fn dtc_pending(&self) -> bool {
+        self.dtc_pending
     }
 
     pub fn update(&mut self, now: Milliseconds) -> FrameSchedule {
@@ -148,6 +188,10 @@ impl FrameScheduler {
             .is_none_or(|last| now.raw().saturating_sub(last.raw()) >= self.slow_period_ms as u64);
         if slow_due {
             schedule.slow = true;
+            if self.dtc_pending {
+                schedule.dtc = true;
+                self.dtc_pending = false;
+            }
             if self.series_count > 0 {
                 schedule.cell_index = Some(self.next_cell);
                 self.next_cell = (self.next_cell + 1) % self.series_count as u8;

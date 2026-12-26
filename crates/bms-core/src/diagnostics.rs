@@ -133,6 +133,21 @@ impl DiagnosticLog {
         })
     }
 
+    /// The most recently captured freeze frame, if any.
+    pub fn newest(&self) -> Option<&FreezeFrame> {
+        let index = if self.next == 0 {
+            MAX_FREEZE_FRAMES - 1
+        } else {
+            self.next - 1
+        };
+        let frame = &self.frames[index];
+        if frame.fault_code == 0 && frame.timestamp.raw() == 0 {
+            None
+        } else {
+            Some(frame)
+        }
+    }
+
     pub fn occurrence_count(&self, kind: FaultKind) -> u16 {
         self.occurrences[(dtc_code(kind) as usize).min(self.occurrences.len() - 1)]
     }

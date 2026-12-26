@@ -25,6 +25,10 @@ pub struct EngineOutput {
     pub charger_command: ChargerCommand,
     pub persistence_dirty: bool,
     pub frame_schedule: FrameSchedule,
+    /// Newest diagnostic trouble code due for broadcast this tick:
+    /// (dtc code, occurrence count, status bitmask). Populated only when
+    /// the frame schedule raises the dtc flag.
+    pub newest_dtc: Option<(u16, u16, u8)>,
 }
 
 pub struct BmsEngine {
@@ -280,6 +284,7 @@ impl BmsEngine {
                 }
             }
             self.seen_latched.0 |= newly_latched;
+            self.scheduler.set_dtc_pending(true);
         }
         // Once a fault fully recovers (neither active nor latched), forget
         // it so a genuinely new occurrence captures a fresh frame.
@@ -320,6 +325,28 @@ impl BmsEngine {
         }
 
         let frame_schedule = self.scheduler.update(now);
+        let newest_dtc = if frame_schedule.dtc {
+            self.diagnostics.newest().map(|frame| {
+                let mut status = 0u8;
+                let kind = crate::fault::FaultSet(0xFFFF)
+                    .iter_kinds()
+                    .find(|kind| dtc_code(*kind) == frame.fault_code);
+                if let Some(kind) = kind {
+                    if self.faults.active.contains(kind) {
+                        status |= crate::telemetry::DTC_STATUS_ACTIVE;
+                    }
+                    if self.faults.latched.contains(kind) {
+                        status |= crate::telemetry::DTC_STATUS_LATCHED;
+                    }
+                    if !self.faults.active.contains(kind) && !self.faults.latched.contains(kind) {
+                        status |= crate::telemetry::DTC_STATUS_HEALED;
+                    }
+                }
+                (frame.fault_code, frame.occurrence_count, status)
+            })
+        } else {
+            None
+        };
 
         EngineOutput {
             state: self.state,
@@ -332,6 +359,7 @@ impl BmsEngine {
             charger_command,
             persistence_dirty: self.persistence_dirty,
             frame_schedule,
+            newest_dtc,
         }
     }
 

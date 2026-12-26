@@ -1062,3 +1062,122 @@ fn taper_detection_requires_both_voltage_and_current_conditions() {
         MilliAmps(1_000)
     ));
 }
+
+#[test]
+fn encode_dtc_frame_layout() {
+    let frame = crate::telemetry::encode_dtc_frame(0x0F, 3, 0x03);
+    assert_eq!(frame, [0x0F, 0x00, 0x03, 0x00, 0x03, 0, 0, 0]);
+}
+
+#[test]
+fn scheduler_raises_dtc_once_per_slow_period() {
+    let mut scheduler = crate::telemetry::FrameScheduler::new(4, 10, 100);
+    scheduler.set_dtc_pending(true);
+    // First slow boundary: dtc raised.
+    let mut raised = false;
+    for t in 0..200u64 {
+        let schedule = scheduler.update(Milliseconds(t));
+        if schedule.dtc {
+            assert!(!raised, "dtc must be raised exactly once");
+            raised = true;
+            assert!(schedule.slow, "dtc rides on slow boundaries");
+        }
+    }
+    assert!(raised);
+    // Without a new event nothing further is raised.
+    for t in 200..500u64 {
+        assert!(!scheduler.update(Milliseconds(t)).dtc);
+    }
+    // A new event re-arms the broadcast.
+    scheduler.set_dtc_pending(true);
+    let mut again = false;
+    for t in 500..800u64 {
+        if scheduler.update(Milliseconds(t)).dtc {
+            again = true;
+        }
+    }
+    assert!(again);
+}
+
+#[test]
+fn scheduler_no_dtc_when_never_signaled() {
+    let mut scheduler = crate::telemetry::FrameScheduler::new(4, 10, 100);
+    for t in 0..1000u64 {
+        assert!(!scheduler.update(Milliseconds(t)).dtc);
+    }
+}
+
+#[test]
+fn engine_broadcasts_newest_dtc_after_latch() {
+    let config = profiles::synthetic_test();
+    let mut engine = BmsEngine::new(config.clone()).unwrap();
+    let mut values = [3_300, 3_300, 3_300, 4_500];
+    let mut saw_dtc = None;
+    for step in 0..500u64 {
+        let now = step * 10;
+        let f = frame(config.series_count, &values, now);
+        let out = engine.step(&f, BmsCommand::None, Milliseconds(now));
+        if let Some((code, occurrence, status)) = out.newest_dtc {
+            saw_dtc = Some((code, occurrence, status));
+            break;
+        }
+        values = [3_300, 3_300, 3_300, 4_500];
+    }
+    let (code, occurrence, status) = saw_dtc.expect("a DTC broadcast must follow the latch");
+    assert_eq!(code, 0x01, "cell overvoltage DTC");
+    assert!(occurrence >= 1);
+    assert!(status & crate::telemetry::DTC_STATUS_ACTIVE != 0);
+}
+
+#[test]
+fn engine_omits_dtc_when_log_empty() {
+    let config = profiles::synthetic_test();
+    let mut engine = BmsEngine::new(config.clone()).unwrap();
+    let values = [3_300, 3_300, 3_300, 3_300];
+    for step in 0..200u64 {
+        let now = step * 10;
+        let f = frame(config.series_count, &values, now);
+        let out = engine.step(&f, BmsCommand::None, Milliseconds(now));
+        assert!(out.newest_dtc.is_none());
+    }
+}
+
+#[test]
+fn engine_marks_healed_when_fault_clears_before_broadcast() {
+    let config = profiles::synthetic_test();
+    let mut engine = BmsEngine::new(config.clone()).unwrap();
+    // Drive overvoltage until the freeze frame capture happens, then clear
+    // the condition and the latched fault before the next slow boundary.
+    let mut captured_at = None;
+    for step in 0..500u64 {
+        let now = step * 10;
+        let values = [3_300, 3_300, 3_300, 4_500];
+        let f = frame(config.series_count, &values, now);
+        engine.step(&f, BmsCommand::None, Milliseconds(now));
+        if engine.diagnostics().newest().is_some() {
+            captured_at = Some(now);
+            break;
+        }
+    }
+    assert!(
+        captured_at.is_some(),
+        "capture must occur under sustained OV"
+    );
+    let mut healed_status = None;
+    for step in 0..200u64 {
+        let now = captured_at.unwrap() + 10 + step * 10;
+        let values = [3_300, 3_300, 3_300, 3_300];
+        let f = frame(config.series_count, &values, now);
+        let out = engine.step(&f, BmsCommand::ClearFaults, Milliseconds(now));
+        if let Some((code, _, status)) = out.newest_dtc {
+            healed_status = Some((code, status));
+            break;
+        }
+    }
+    let (code, status) = healed_status.expect("broadcast must still occur");
+    assert_eq!(code, 0x01);
+    assert_eq!(status & crate::telemetry::DTC_STATUS_ACTIVE, 0, "cleared");
+    if status & crate::telemetry::DTC_STATUS_LATCHED == 0 {
+        assert_ne!(status & crate::telemetry::DTC_STATUS_HEALED, 0);
+    }
+}

@@ -71,6 +71,7 @@ mod firmware {
     const CAN_ID_SLOW: u32 = 0xB001;
     const CAN_ID_CELL_BASE: u32 = 0xB100;
     const CAN_ID_CHARGER: u32 = 0x1806_E5F4;
+    const CAN_ID_DTC: u32 = 0xB040;
 
     /// Placeholder acquisition shaped like the real pipeline: raw ADC
     /// millivolts pass through the board scaling helpers exactly as they
@@ -110,6 +111,7 @@ mod firmware {
         telemetry: &TelemetrySnapshot,
         frame: &MeasurementFrame,
         charger: bms_hal::ChargerCommand,
+        newest_dtc: Option<(u16, u16, u8)>,
     ) {
         if schedule.fast {
             CAN_TX_JOBS
@@ -132,6 +134,16 @@ mod firmware {
                 .try_send(CanJob {
                     id: CAN_ID_SLOW,
                     data: encode_slow_frame(telemetry),
+                })
+                .ok();
+        }
+        if schedule.dtc
+            && let Some((code, occurrence, status)) = newest_dtc
+        {
+            CAN_TX_JOBS
+                .try_send(CanJob {
+                    id: CAN_ID_DTC,
+                    data: bms_core::telemetry::encode_dtc_frame(code, occurrence, status),
                 })
                 .ok();
         }
@@ -283,6 +295,7 @@ mod firmware {
                 &output.telemetry,
                 &frame,
                 output.charger_command,
+                output.newest_dtc,
             );
             check_in(TASK_BIT_PROTECTION);
         }
