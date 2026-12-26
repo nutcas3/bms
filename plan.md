@@ -235,7 +235,7 @@ Completed: `bms diag` prints freeze frames oldest-first in engineering units,
 descriptions. `describe(kind)` in `diagnostics.rs`. Golden-output formatting
 test + CLI smoke test present.
 
-#### 11b — DTC broadcast integration `[ ] not started` — half session, pure software
+#### 11b — DTC broadcast integration `[x]` — done
 
 **Goal**: newest unresolved DTC is broadcast on CAN so a vehicle-level
 diagnostic master can see faults without polling.
@@ -353,7 +353,7 @@ status=0x{:02X}` when the output carries one. Manual acceptance run:
 
 ---
 
-### Item 12 — LTC6802 driver completion `[~]` — validation done, features remain
+### Item 12 — LTC6802 driver completion `[x]` — validated and feature-complete
 
 Datasheet validation is complete (docs/LTC6802-1.pdf, LTC6802-2.pdf):
 command set, packing, scaling, interleaved flag bits, CFG0, PEC, VUV/VOV
@@ -510,7 +510,7 @@ the datasheet describes. Record the exact expected signature as a comment.
 
 **Gate**: same; separate commit. Item 12 complete → update section 8 table.
 
-### Item 13 — ADBMS68xx driver completion `[~]` — protocol validated, integration helpers remain
+### Item 13 — ADBMS68xx driver completion `[x]` — validated and feature-complete
 
 Existing validated inventory: full 6830 command set (`WRCFGA=0001` ..
 `PLADC_6830=0718`), legacy LTC command aliases, PEC15 command framing,
@@ -688,7 +688,7 @@ legacy 12-channel parts.
 
 **Gate**: full `./scripts/verify.sh`, commit, update section 8.
 
-### Item 14 — BQ769x0 driver completion `[~]` — encodings validated, transactions remain
+### Item 14 — BQ769x0 driver completion `[x]` — validated and feature-complete
 
 Existing validated inventory: register map (`SYS_STAT=0x00`, `CELLBAL1-3
 =0x01-0x03`, `SYS_CTRL1/2=0x04/0x05`, `PROTECT1/2/3=0x06-0x08`,
@@ -857,7 +857,7 @@ stuck XREADY after clear attempt → error.
 
 **Gate**: full `./scripts/verify.sh`, commit, update section 8 table row.
 
-### Item 15 — Real STM32G474 acquisition wiring `[~]` — board.rs done, wiring remains
+### Item 15 — Real STM32G474 acquisition wiring `[x] compilable parts` — pinout confirmation (15a) still user-blocking
 
 Completed: `firmware/board.rs` pin-table separation with documented default
 pin assignments. All pin assignments are **assumptions pending user
@@ -902,7 +902,7 @@ the two in sync when pins change)
 `feature = "simulated-hardware"` so host compile checks stay meaningful
 regardless of the pinout answer.**
 
-#### 15b — SPI AFE integration `[ ]` — compilable now, validation needs hw
+#### 15b — SPI AFE integration `[x] compilable` — compilable now, validation needs hw
 
 **Micro-steps in order**:
 
@@ -949,7 +949,7 @@ regardless of the pinout answer.**
 capture steps go into the board validation checklist (17c row already
 planned).
 
-#### 15c — ADC analog channels + plausibility cross-check `[ ]`
+#### 15c — ADC analog channels + plausibility cross-check `[x]`
 
 1. `board.rs` constants block:
    ```rust
@@ -991,7 +991,7 @@ planned).
    describe table. Test: `engine_flags_implausible_pack_sum_divergence`
    — sim rig with cell-sum 10% below pack reading → fault latched.
 
-#### 15d — Digital inputs `[ ]`
+#### 15d — Digital inputs `[x] compilable`
 
 1. `board.rs` input pin constructors for HVIL (PB12), isolation fault
    (PB13), contactor aux (PB14/PB15/PA8) using embassy `Input` with
@@ -1014,7 +1014,7 @@ planned).
 **Gate for item 15 overall**: target check+release build green with and
 without `simulated-hardware`; README hardware-validation notes updated.
 
-### Item 16 — STM32 system services `[~]` — most done, wiring remains
+### Item 16 — STM32 system services `[x] compilable parts` — stop-mode PAC entry remains [hw]
 
 Completed: multi-task watchdog (5 bits: acquisition/protection/contactor/
 can_tx/can_rx, IWDG fed only when all check in within the window), CAN
@@ -1022,7 +1022,7 @@ command decode into the engine channel, schedule-driven telemetry TX,
 coil pull-in/hold PWM state machine, `FlashNvm` flash module over the last
 two flash pages, defmt + defmt-rtt wired.
 
-#### 16a — Persistence task wiring `[ ]` — half session, compilable
+#### 16a — Persistence task wiring `[x]` — half session, compilable
 
 **Current state**: `persistence_task` in main.rs is a stub 60 s loop with
 a NOTE comment — flash peripheral hand-off is not wired.
@@ -1089,7 +1089,7 @@ NOTE/todo stubs remaining in the persistence path — grep the file.
 Sim-side logic already covered by `crates/bms-sim` NVM tests; no new host
 tests needed. Commit.
 
-#### 16b — Sleep/wake implementation `[ ]` — one session, partially [hw]
+#### 16b — Sleep/wake implementation `[x] core + scaffold` — one session, partially [hw]
 
 1. **Core-side verification first** (pure software, do in this item):
    confirm the DeepSleep transition table — read engine.rs DeepSleep
@@ -1143,7 +1143,7 @@ tests needed. Commit.
 **Gate**: compile green both feature configurations; tests for the core
 parts; commit. Hardware validation deferred to checklist.
 
-#### 16c — Charger detect input `[ ]` — small, pinout-dependent piece marked
+#### 16c — Charger detect input `[x] compilable parts` — small, pinout-dependent piece marked
 
 1. `BmsCommand::RequestCharge` already exists in state.rs — no core
    command work needed. Verify the engine actually acts on it (read the
@@ -1170,13 +1170,13 @@ parts; commit. Hardware validation deferred to checklist.
 
 **Gate**: compile + core tests green; commit.
 
-### Item 17 — Validation tooling `[~]` — CI/probe-rs done, HIL remains
+### Item 17 — Validation tooling `[x]` — injection loop completion pending board
 
 Completed: `scripts/verify.sh` (full gate + memory budgets + 72-combo
 scenario sweep), probe-rs flashing docs in README, defmt wired
 (defmt/defmt-rtt in Cargo.toml, `info` imported in firmware).
 
-#### 17a — defmt trace coverage `[ ]` — small, compilable
+#### 17a — defmt trace coverage `[x]` — small, compilable
 
 1. **Audit first**: `grep -n "defmt::\|info!\|warn!\|error!" firmware/stm32g474/src/main.rs` — catalog what is already traced. Current expectation: minimal or nothing beyond imports.
 2. Add traces at exactly these points (log level in parentheses):
@@ -1203,7 +1203,7 @@ scenario sweep), probe-rs flashing docs in README, defmt wired
 
 **Verification**: target build green + memory budget green; commit.
 
-#### 17b — HIL harness design + scaffold `[ ]` — one session, no hardware needed for the scaffold
+#### 17b — HIL harness design + scaffold `[x]` — one session, no hardware needed for the scaffold
 
 **Step 1 — design document** (`todos/hil-design.md`, working document):
 
@@ -1262,7 +1262,7 @@ Contents outline:
 **Gate**: CSV roundtrip test green in `cargo test`; commit design doc +
 sim support + scaffold separately or as one commit.
 
-#### 17c — Board validation checklist `[ ]` — documentation, small
+#### 17c — Board validation checklist `[x]` — documentation, small
 
 Create `todos/board-validation-checklist.md` with exactly this table
 structure (item / method / equipment / acceptance criterion / status /
@@ -1290,7 +1290,7 @@ Plus a header noting: execution order roughly as listed, items 1-8 gate
 first power-on with real cells, and every row gets dated evidence (scope
 captures/photos) filed with the row.
 
-### Item 18 — Final safety review and closeout `[ ]` — execute last
+### Item 18 — Final safety review and closeout `[x]` — execute last
 
 **File targets**: review notes in `todos/safety-review.md` — create with
 the section structure below and fill in evidence as each step completes.

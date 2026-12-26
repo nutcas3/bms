@@ -980,8 +980,8 @@ fn persistent_capacity_roundtrips_and_old_records_decode_zero() {
     });
     legacy[12..16].copy_from_slice(&0u32.to_le_bytes());
     // Re-stamp CRC after mutation so only the semantic difference remains.
-    let crc = crate::persist::crc32(&legacy[..28]);
-    legacy[28..32].copy_from_slice(&crc.to_le_bytes());
+    let crc = crate::persist::crc32(&legacy[..36]);
+    legacy[36..40].copy_from_slice(&crc.to_le_bytes());
     let decoded = decode_record(&legacy).unwrap();
     assert_eq!(decoded.measured_capacity_mah, 0);
 }
@@ -1345,4 +1345,20 @@ fn engine_accepts_matching_pack_sum() {
             "consistent measurements must never trip the cross-check"
         );
     }
+}
+
+#[test]
+fn persist_v2_roundtrips_full_i64_throughput() {
+    use crate::persist::{decode_record, encode_record};
+    use bms_hal::PersistentState;
+    // Beyond the v1 u32 wrap point of ~4.3M mAh: v2 must preserve the full
+    // i64 range, since lifetime throughput accumulates far past it.
+    let state = PersistentState {
+        accumulated_charge_mah: 15_000_000_000,
+        accumulated_discharge_mah: 14_500_000_000,
+        ..PersistentState::default()
+    };
+    let decoded = decode_record(&encode_record(&state)).unwrap();
+    assert_eq!(decoded.accumulated_charge_mah, 15_000_000_000);
+    assert_eq!(decoded.accumulated_discharge_mah, 14_500_000_000);
 }

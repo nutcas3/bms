@@ -8,8 +8,13 @@
 use bms_hal::PercentMilli;
 use bms_hal::PersistentState;
 
-pub const RECORD_LEN: usize = 32;
-const MAGIC: u32 = 0x424D_5350; // "BMSP"
+pub const RECORD_LEN: usize = 40;
+// Record format v2: throughput counters widened from u32 to full i64
+// after the safety review found the v1 truncation wrapped at ~4.3M mAh —
+// under a year of cycling for a real pack. The magic change means v1
+// records decode as blank (safe cold start), which is correct because no
+// v1 record ever shipped on hardware.
+const MAGIC: u32 = 0x424D_5351; // "BMSQ" — v2
 
 /// CRC-32 (IEEE 802.3, polynomial 0xEDB88320) over the record payload.
 /// Implemented in const-friendly form so no external dependency is needed in
@@ -27,8 +32,10 @@ pub fn crc32(bytes: &[u8]) -> u32 {
 }
 
 /// Serializes the state into the fixed-size record. Layout, little-endian:
-/// magic u32 | generation u32 | soc percent-milli i32 | reserved u32 |
-/// accumulated charge mAh i64 | accumulated discharge mAh i64 | crc32 u32.
+/// magic u32 | generation u32 | soc percent-milli i32 | measured capacity
+/// mAh u32 | accumulated charge mAh i64 | accumulated discharge mAh i64 |
+/// charge cycles-milli u32 | crc32 u32. 40 bytes total — aligned to the
+/// STM32G4 8-byte flash write granularity.
 pub fn encode_record(state: &PersistentState) -> [u8; RECORD_LEN] {
     let mut out = [0u8; RECORD_LEN];
     out[0..4].copy_from_slice(&MAGIC.to_le_bytes());
@@ -36,11 +43,11 @@ pub fn encode_record(state: &PersistentState) -> [u8; RECORD_LEN] {
     let soc = state.state_of_charge.map(|s| s.raw()).unwrap_or(-1);
     out[8..12].copy_from_slice(&soc.to_le_bytes());
     out[12..16].copy_from_slice(&state.measured_capacity_mah.to_le_bytes());
-    out[16..20].copy_from_slice(&(state.accumulated_charge_mah as u32).to_le_bytes());
-    out[20..24].copy_from_slice(&(state.accumulated_discharge_mah as u32).to_le_bytes());
-    out[24..28].copy_from_slice(&state.charge_cycles_milli.to_le_bytes());
-    let crc = crc32(&out[..28]);
-    out[28..32].copy_from_slice(&crc.to_le_bytes());
+    out[16..24].copy_from_slice(&state.accumulated_charge_mah.to_le_bytes());
+    out[24..32].copy_from_slice(&state.accumulated_discharge_mah.to_le_bytes());
+    out[32..36].copy_from_slice(&state.charge_cycles_milli.to_le_bytes());
+    let crc = crc32(&out[..36]);
+    out[36..40].copy_from_slice(&crc.to_le_bytes());
     out
 }
 
@@ -54,8 +61,8 @@ pub fn decode_record(bytes: &[u8]) -> Option<PersistentState> {
     if u32::from_le_bytes(bytes[0..4].try_into().ok()?) != MAGIC {
         return None;
     }
-    let crc = u32::from_le_bytes(bytes[28..32].try_into().ok()?);
-    if crc32(&bytes[..28]) != crc {
+    let crc = u32::from_le_bytes(bytes[36..40].try_into().ok()?);
+    if crc32(&bytes[..36]) != crc {
         return None;
     }
     let soc_raw = i32::from_le_bytes(bytes[8..12].try_into().ok()?);
@@ -67,9 +74,9 @@ pub fn decode_record(bytes: &[u8]) -> Option<PersistentState> {
     Some(PersistentState {
         state_of_charge,
         fault_generation: u32::from_le_bytes(bytes[4..8].try_into().ok()?),
-        accumulated_charge_mah: u32::from_le_bytes(bytes[16..20].try_into().ok()?) as i64,
-        accumulated_discharge_mah: u32::from_le_bytes(bytes[20..24].try_into().ok()?) as i64,
-        charge_cycles_milli: u32::from_le_bytes(bytes[24..28].try_into().ok()?),
+        accumulated_charge_mah: i64::from_le_bytes(bytes[16..24].try_into().ok()?),
+        accumulated_discharge_mah: i64::from_le_bytes(bytes[24..32].try_into().ok()?),
+        charge_cycles_milli: u32::from_le_bytes(bytes[32..36].try_into().ok()?),
         measured_capacity_mah: u32::from_le_bytes(bytes[12..16].try_into().ok()?),
     })
 }

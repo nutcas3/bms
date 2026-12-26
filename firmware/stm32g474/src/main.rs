@@ -37,7 +37,11 @@ mod firmware {
     /// the persistence task. Capacity 2 with try_send drop policy: a newer
     /// dirty event always re-triggers, so dropping a stale record only
     /// loses superseded data.
-    static PERSIST_RECORDS: Channel<CriticalSectionRawMutex, [u8; 32], 2> = Channel::new();
+    static PERSIST_RECORDS: Channel<
+        CriticalSectionRawMutex,
+        [u8; bms_core::persist::RECORD_LEN],
+        2,
+    > = Channel::new();
 
     /// Flash-write counter for wear instrumentation. RAM-only by design:
     /// persisting the counter would itself cost wear on every write, so
@@ -843,6 +847,10 @@ mod firmware {
     #[embassy_executor::task]
     async fn watchdog_task() {
         let mut watchdog = embassy_stm32::wdg::IndependentWatchdog::new(
+            // SAFETY: IWDG is used exactly once, here — no other code
+            // references the peripheral, so stealing the singleton cannot
+            // alias. embassy requires the steal pattern for peripherals
+            // not passed through the init struct.
             unsafe { embassy_stm32::peripherals::IWDG::steal() },
             500_000,
         );
