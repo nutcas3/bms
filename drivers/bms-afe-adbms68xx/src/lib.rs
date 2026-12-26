@@ -29,6 +29,24 @@ pub const RDSALL: [u8; 2] = [0x00, 0x10];
 pub const RDCSALL: [u8; 2] = [0x00, 0x11];
 pub const RDAUXA_6830: [u8; 2] = [0x00, 0x19];
 pub const RDAUXB_6830: [u8; 2] = [0x00, 0x1A];
+pub const RDAUXC_6830: [u8; 2] = [0x00, 0x1B];
+pub const RDAUXD_6830: [u8; 2] = [0x00, 0x1F];
+
+/// Composes an ADAX (auxiliary ADC conversion start) command for the
+/// ADBMS6830. Bit layout validated against datasheet Table 23/24: the
+/// 11-bit command code is `1 0 OW PUP CH[4] 0 1 CH[3:0]` with the code
+/// mapping directly onto command-word bits 10..0 (same convention as
+/// ADCV). `pup` selects pull-up rather than pull-down current sources for
+/// open-wire conversions; `ch` selects the input channel, with 0 cycling
+/// through all auxiliary inputs.
+pub const fn adax(pup: bool, ch: u8) -> [u8; 2] {
+    let command: u16 =
+        0x410 | ((pup as u16) << 7) | (((ch as u16) & 0x10) << 2) | ((ch as u16) & 0x0F);
+    [(command >> 8) as u8, (command & 0xff) as u8]
+}
+
+/// ADAX conversion start measuring all auxiliary inputs.
+pub const ADAX_ALL: [u8; 2] = adax(false, 0);
 pub const WRPWM1: [u8; 2] = [0x00, 0x20];
 pub const WRPWM2: [u8; 2] = [0x00, 0x21];
 pub const RDPWM1: [u8; 2] = [0x00, 0x22];
@@ -357,6 +375,183 @@ pub fn encode_pwm_half(duty: &[u8]) -> [u8; 3] {
     out
 }
 
+/// Generates one isoSPI wakeup pulse: a single dummy-byte transaction,
+/// whose chip-select low-high edge is the electrical wake signal each
+/// chained device position needs. Validated against the ADBMS6821/6822
+/// transceiver datasheet (VWAKE 400 mV for tDWELL >= 240 ns — any SPI
+/// transaction exceeds this by orders of magnitude) and the ADBMS6830B
+/// wakeup pseudocode `repeat(NUMDEV) { CSB low; CSB high; wait }`.
+///
+/// The caller must delay [`WAKEUP_PULSE_WAIT_US`] after the returned pulse
+/// count completes before issuing the first real command, and must
+/// complete that command within [`IDLE_TIMEOUT_US`] of the last pulse or
+/// the chain returns to idle. If any transaction on a previously working
+/// chain returns all-0xFF or all-zero data, the chain has likely fallen
+/// asleep mid-session: re-wake and treat the event as communication-fault
+/// evidence. Retry logic belongs to the board integration layer, not the
+/// codec.
+pub fn wakeup_pulse<SPI>(spi: &mut SPI) -> Result<(), SPI::Error>
+where
+    SPI: embedded_hal::spi::SpiDevice,
+{
+    spi.write(&[0x00])
+}
+
+/// Wakes a whole chain by issuing one pulse per device position, waiting
+/// the per-device dwell between pulses as the datasheet pseudocode
+/// requires. `delay` is the host's blocking delay (embedded-hal 1.0
+/// `DelayNs`); board integrations using Embassy can adapt `embassy_time`
+/// or a cycle-counter delay.
+pub fn wakeup_chain<SPI, D>(spi: &mut SPI, delay: &mut D, devices: usize) -> Result<(), SPI::Error>
+where
+    SPI: embedded_hal::spi::SpiDevice,
+    D: embedded_hal::delay::DelayNs,
+{
+    for _ in 0..devices.max(1) {
+        wakeup_pulse(spi)?;
+        delay.delay_us(WAKEUP_PULSE_WAIT_US);
+    }
+    Ok(())
+}
+
+/// Converts a core balancing bitmask into per-cell PWM nibble duties for
+/// the ADBMS6830. Validated against the datasheet memory map (Tables
+/// 95-96): the PWM runs at a 937 ms period with a 4-bit duty per cell,
+/// 0x0 = discharge off and 0xF = continuous. `active_duty` is the nibble
+/// written for enabled cells; callers choose it from thermal/current
+/// budgets (the core balancing controller owns the mask, not the duty).
+pub fn mask_to_pwm(mask: u16, active_duty: u8) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for (index, slot) in out.iter_mut().enumerate() {
+        if mask & (1 << index) != 0 {
+            *slot = active_duty & 0x0F;
+        }
+    }
+    out
+}
+
+/// Packs per-cell nibble duties for PWM Register Group A (channels 1-12),
+/// validated against datasheet Table 95: two channels per byte, odd
+/// channel in the low nibble, even in the high nibble.
+pub fn encode_pwm_group_a_6830(nibbles: &[u8; 16]) -> [u8; 6] {
+    let mut out = [0u8; 6];
+    for byte in 0..6 {
+        let lo = nibbles[byte * 2] & 0x0F;
+        let hi = nibbles[byte * 2 + 1] & 0x0F;
+        out[byte] = lo | (hi << 4);
+    }
+    out
+}
+
+/// Packs per-cell nibble duties for PWM Register Group B (channels 13-16),
+/// validated against datasheet Table 96: channels 13/14 in byte 0, 15/16 in
+/// byte 1, and bytes 2-5 written as all-ones per the register map.
+pub fn encode_pwm_group_b_6830(nibbles: &[u8; 16]) -> [u8; 6] {
+    let mut out = [0xFFu8; 6];
+    out[0] = (nibbles[12] & 0x0F) | ((nibbles[13] & 0x0F) << 4);
+    out[1] = (nibbles[14] & 0x0F) | ((nibbles[15] & 0x0F) << 4);
+    out
+}
+
+/// Converts a measured GPIO voltage into a temperature. A trait (not a
+/// closure) so board integrations can carry calibration state; input is the
+/// GPIO channel voltage in millivolts, output is decidegrees Celsius.
+/// Whether the measurement is ratiometric to the AFE's regulator depends
+/// on the board's NTC divider topology — pass the conversion that matches
+/// the hardware.
+pub trait NtcConverter {
+    fn convert(&self, adc_mv: i32) -> i32;
+}
+
+/// Table-driven NTC conversion with linear interpolation. `table` holds
+/// `(millivolts, decidegrees)` pairs sorted by ascending voltage for a
+/// high-side-pullup divider, or descending for a low-side one — either
+/// monotonic direction is accepted, mixed order is rejected. Inputs
+/// outside the table clamp at the endpoints rather than extrapolating,
+/// since a broken sensor wire rails the ADC and should report the
+/// limiting temperature, not a fantasy value.
+pub struct LookupNtc<const N: usize> {
+    table: [(i32, i32); N],
+}
+
+/// Constructor failure for [`LookupNtc`]: the table must contain at least
+/// two entries and be strictly monotonic in voltage (either direction).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct NtcTableError;
+
+impl<const N: usize> LookupNtc<N> {
+    pub fn new(table: [(i32, i32); N]) -> Result<Self, NtcTableError> {
+        if N < 2 {
+            return Err(NtcTableError);
+        }
+        let ascending = table[1].0 > table[0].0;
+        for pair in table.windows(2) {
+            let consistent = if ascending {
+                pair[1].0 > pair[0].0
+            } else {
+                pair[1].0 < pair[0].0
+            };
+            if !consistent {
+                return Err(NtcTableError);
+            }
+        }
+        Ok(Self { table })
+    }
+}
+
+impl<const N: usize> NtcConverter for LookupNtc<N> {
+    fn convert(&self, adc_mv: i32) -> i32 {
+        let ascending = self.table[1].0 > self.table[0].0;
+        let beyond_low = if ascending {
+            adc_mv <= self.table[0].0
+        } else {
+            adc_mv >= self.table[0].0
+        };
+        let beyond_high = if ascending {
+            adc_mv >= self.table[N - 1].0
+        } else {
+            adc_mv <= self.table[N - 1].0
+        };
+        if beyond_low {
+            return self.table[0].1;
+        }
+        if beyond_high {
+            return self.table[N - 1].1;
+        }
+        for pair in self.table.windows(2) {
+            let (v0, t0) = pair[0];
+            let (v1, t1) = pair[1];
+            let inside = if ascending {
+                adc_mv >= v0 && adc_mv <= v1
+            } else {
+                adc_mv <= v0 && adc_mv >= v1
+            };
+            if inside {
+                // i64 intermediate: the voltage span times the temperature
+                // span can overflow i32 for wide tables.
+                let num = (t1 - t0) as i64 * (adc_mv - v0) as i64;
+                let den = (v1 - v0) as i64;
+                return t0 + (num / den) as i32;
+            }
+        }
+        self.table[N - 1].1
+    }
+}
+
+/// Reads GPIO channels and converts them through the board's NTC model
+/// into decidegrees Celsius. Only the first `NTEMP` channels are
+/// returned; boards populate fewer thermistors than the GPIO count.
+pub fn convert_temperatures<const NTEMP: usize>(
+    gpio_mv: &[MilliVolts],
+    converter: &impl NtcConverter,
+    out: &mut [i32; NTEMP],
+) {
+    for (index, slot) in out.iter_mut().enumerate() {
+        let mv = gpio_mv.get(index).map(|v| v.raw()).unwrap_or(0);
+        *slot = converter.convert(mv);
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum AdbmsError<E> {
     Spi(E),
@@ -545,11 +740,64 @@ where
         }
     }
 
+    /// Starts an auxiliary ADC conversion measuring all GPIO inputs.
+    /// Aux conversions must be triggered separately from cell conversions;
+    /// the aux registers hold whatever the last conversion produced.
+    pub fn start_aux_conversion(&mut self) -> Result<(), AdbmsError<SPI::Error>> {
+        let frame = command_frame(ADAX_ALL);
+        self.spi.write(&frame).map_err(AdbmsError::Spi)
+    }
+
+    /// Writes both PWM register groups of a single ADBMS6830 device from a
+    /// core balancing bitmask. Register groups in this family are always
+    /// six data bytes — the group encoders handle the channel mapping and
+    /// the all-ones padding of unused bytes per the memory map. Measurement
+    /// interaction per the datasheet: PWM discharge is interrupted during
+    /// S-measurements started with DCP = 0, and discharge current otherwise
+    /// distorts cell readings through cable resistance; the acquisition
+    /// layer owns that sequencing decision.
+    pub fn write_balancing_pwm(
+        &mut self,
+        mask: u16,
+        active_duty: u8,
+    ) -> Result<(), AdbmsError<SPI::Error>> {
+        let nibbles = mask_to_pwm(mask, active_duty);
+        self.write_register_payload(WRPWM1, &encode_pwm_group_a_6830(&nibbles))?;
+        self.write_register_payload(WRPWM2, &encode_pwm_group_b_6830(&nibbles))
+    }
+
+    /// Reads all ten GPIO channels of one ADBMS6830 device as voltages.
+    /// Layout validated against the memory map: group A carries GPIO1-3,
+    /// B carries GPIO4-6, C carries GPIO7-9, and D carries GPIO10 in its
+    /// first channel (followed by the VMV/VPV measurements, which are not
+    /// GPIOs and are skipped here). Scaling is identical to the cell
+    /// registers: signed 16-bit, (raw * 150 uV) + 1.5 V.
+    pub fn read_gpio_voltages(&mut self) -> Result<[MilliVolts; 10], AdbmsError<SPI::Error>> {
+        let mut out = [MilliVolts::ZERO; 10];
+        let group_a = self.read_aux_group(RDAUXA_6830)?;
+        let group_b = self.read_aux_group(RDAUXB_6830)?;
+        let group_c = self.read_aux_group(RDAUXC_6830)?;
+        let group_d = self.read_aux_group(RDAUXD_6830)?;
+        out[0..3].copy_from_slice(&group_a);
+        out[3..6].copy_from_slice(&group_b);
+        out[6..9].copy_from_slice(&group_c);
+        out[9] = group_d[0];
+        Ok(out)
+    }
+
     /// Reads all cell voltages of a daisy chain into `out`, ordered device 0
     /// first. `out` must hold `variant.cells_per_device() * device_count`
     /// entries. Each device's 8-byte block per group is integrity-verified
     /// independently; a single corrupted device fails the whole read, which
     /// is the safe behavior for a series string.
+    ///
+    /// Wire ordering validated against the ADBMS6830B datasheet serial
+    /// interface overview (Figure 31, isoSPI read timing): the nearest
+    /// device (Device 1, whose Port A faces the host) shifts its data out
+    /// first, followed by progressively further devices. Logical order and
+    /// wire order therefore coincide when device 0 is defined as nearest
+    /// the host, so no inversion is applied. Board integrations that wire
+    /// the chain physically reversed must reverse indices themselves.
     pub fn read_chain_cell_voltages(
         &mut self,
         out: &mut [MilliVolts],
@@ -929,5 +1177,167 @@ mod tests {
         // Two writes: CFGA then CFGB (a read also counts as a transaction but
         // none happens here).
         assert_eq!(spi.transactions, 2);
+    }
+    #[test]
+    fn adax_command_layout_matches_datasheet_table() {
+        // CC bits `1 0 OW PUP CH[4] 0 1 CH[3:0]` mapped onto bits 10..0:
+        // base = bit10 + bit4 = 0x400 + 0x10 = 0x410.
+        assert_eq!(adax(false, 0), [0x04, 0x10]);
+        // PUP sets bit7.
+        assert_eq!(adax(true, 0), [0x04, 0x90]);
+        // CH4 sets bit6, low channel bits pass through.
+        assert_eq!(adax(false, 0x10), [0x04, 0x50]);
+        assert_eq!(adax(false, 0x05), [0x04, 0x15]);
+    }
+
+    #[test]
+    fn mask_to_pwm_full_mask_all_active() {
+        let out = mask_to_pwm(0xFFFF, 0x0A);
+        assert!(out.iter().all(|&n| n == 0x0A));
+    }
+
+    #[test]
+    fn mask_to_pwm_zero_mask_all_off() {
+        let out = mask_to_pwm(0x0000, 0x0F);
+        assert!(out.iter().all(|&n| n == 0));
+    }
+
+    #[test]
+    fn mask_to_pwm_sparse_mixed() {
+        let out = mask_to_pwm(0x0005, 0x0F);
+        assert_eq!(out[0], 0x0F);
+        assert_eq!(out[2], 0x0F);
+        assert_eq!(out[1], 0);
+        assert_eq!(out[15], 0);
+    }
+
+    #[test]
+    fn mask_to_pwm_duty_is_nibble_clamped() {
+        let out = mask_to_pwm(0x0001, 0xFF);
+        assert_eq!(out[0], 0x0F, "duty is a 4-bit field");
+    }
+
+    #[test]
+    fn pwm_group_a_packs_odd_low_even_high() {
+        let mut nibbles = [0u8; 16];
+        nibbles[0] = 0x0A; // channel 1
+        nibbles[1] = 0x05; // channel 2
+        nibbles[10] = 0x03; // channel 11
+        nibbles[11] = 0x0C; // channel 12
+        let group = encode_pwm_group_a_6830(&nibbles);
+        assert_eq!(group[0], 0x5A, "ch2 high nibble, ch1 low");
+        assert_eq!(group[5], 0xC3, "ch12 high, ch11 low");
+    }
+
+    #[test]
+    fn pwm_group_b_pads_unused_bytes_with_ones() {
+        let mut nibbles = [0u8; 16];
+        nibbles[12] = 0x07;
+        nibbles[15] = 0x09;
+        let group = encode_pwm_group_b_6830(&nibbles);
+        assert_eq!(group[0], 0x07);
+        assert_eq!(group[1], 0x90, "ch16 high nibble, ch15 low zero");
+        assert_eq!(&group[2..], &[0xFF, 0xFF, 0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn lookup_ntc_endpoints_exact() {
+        let ntc = LookupNtc::new([(500, 800), (1500, 250), (3000, -100)]).unwrap();
+        use crate::NtcConverter;
+        assert_eq!(ntc.convert(500), 800);
+        assert_eq!(ntc.convert(3000), -100);
+    }
+
+    #[test]
+    fn lookup_ntc_midpoint_interpolates() {
+        let ntc = LookupNtc::new([(1000, 200), (2000, 400)]).unwrap();
+        use crate::NtcConverter;
+        assert_eq!(ntc.convert(1500), 300);
+    }
+
+    #[test]
+    fn lookup_ntc_clamps_out_of_range() {
+        let ntc = LookupNtc::new([(1000, 200), (2000, 400)]).unwrap();
+        use crate::NtcConverter;
+        assert_eq!(ntc.convert(0), 200);
+        assert_eq!(ntc.convert(5000), 400);
+    }
+
+    #[test]
+    fn lookup_ntc_supports_descending_tables() {
+        // Low-side divider: voltage falls as temperature rises.
+        let ntc = LookupNtc::new([(3000, -100), (1500, 250), (500, 800)]).unwrap();
+        use crate::NtcConverter;
+        assert_eq!(ntc.convert(2250), 75);
+        assert_eq!(ntc.convert(3000), -100);
+        assert_eq!(ntc.convert(4000), -100, "clamp high side");
+    }
+
+    #[test]
+    fn lookup_ntc_rejects_unsorted_table() {
+        assert!(LookupNtc::new([(1000, 0), (500, 0), (2000, 0)]).is_err());
+        assert!(
+            LookupNtc::new([(1000, 0), (1000, 0)]).is_err(),
+            "flat is not monotonic"
+        );
+    }
+
+    #[test]
+    fn convert_temperatures_maps_in_order() {
+        let ntc = LookupNtc::new([(0, 0), (5000, 500)]).unwrap();
+        let gpio = [MilliVolts(2500), MilliVolts(5000)];
+        let mut out = [0i32; 2];
+        convert_temperatures(&gpio, &ntc, &mut out);
+        assert_eq!(out[0], 250);
+        assert_eq!(out[1], 500);
+    }
+
+    struct WakeupMockSpi {
+        writes: usize,
+    }
+
+    impl embedded_hal::spi::ErrorType for WakeupMockSpi {
+        type Error = core::convert::Infallible;
+    }
+
+    impl embedded_hal::spi::SpiDevice for WakeupMockSpi {
+        fn transaction(
+            &mut self,
+            operations: &mut [embedded_hal::spi::Operation<'_, u8>],
+        ) -> Result<(), Self::Error> {
+            for operation in operations {
+                if let embedded_hal::spi::Operation::Write(_) = operation {
+                    self.writes += 1;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    struct MockDelay {
+        micros: u32,
+    }
+
+    impl embedded_hal::delay::DelayNs for MockDelay {
+        fn delay_ns(&mut self, ns: u32) {
+            self.micros += ns / 1000;
+        }
+    }
+
+    #[test]
+    fn wakeup_chain_pulses_once_per_device() {
+        let mut spi = WakeupMockSpi { writes: 0 };
+        let mut delay = MockDelay { micros: 0 };
+        wakeup_chain(&mut spi, &mut delay, 4).unwrap();
+        assert_eq!(spi.writes, 4);
+        assert_eq!(delay.micros, 4 * WAKEUP_PULSE_WAIT_US);
+    }
+
+    #[test]
+    fn wakeup_chain_single_device_minimum() {
+        let mut spi = WakeupMockSpi { writes: 0 };
+        let mut delay = MockDelay { micros: 0 };
+        wakeup_chain(&mut spi, &mut delay, 0).unwrap();
+        assert_eq!(spi.writes, 1, "zero devices still means one pulse position");
     }
 }
