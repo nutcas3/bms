@@ -1402,10 +1402,22 @@ the todos directory has grown session scratch files.
 These are not required for the first working BMS but are natural follow-ons.
 No work until items above close or the user reprioritizes.
 
-### 5x-a — ADBMS2950 extended surface `[ ]`
+### 5x-a — ADBMS2950 extended surface `[x]` (completed 2026-12-26)
 
-Driver currently covers the primary current/voltage measurement path.
-Expansion surface, all documented in docs/adbms2950b.pdf:
+**Status: implemented** in the restructured driver crate
+(`commands/codec/config` modules, 22 tests). Delivered: V1-V10 redundant
+voltage decode (`decode_voltage_groups` + `read_voltage_groups`), ADV/ADX
+conversion encoders, AUX diagnostic channel decode (supplies, references,
+die temperatures, oscillator monitor), field-level CFGA/CFGB encoders
+including OC threshold/deglitch/output-mode/gain configuration with
+`write_configuration` ordering CFGB before CFGA-OCEN per the datasheet
+latching rule, RDOC overcurrent result decode, FLAG register decode with
+coordinate-verified bit positions (RESERVED spans bits 7-6 in bytes 0/1),
+STAT pin-readback decode, CLRFLAG/CLRO clear commands, and accumulator
+averaging corrections (RDVBACC layout + scaling per Tables 44/45).
+NTC-temperature support on this device is the ratiometric Vx measurement
+path (VSx bits select VREF1P25 reference), not a separate GPIO-ADC
+surface. Original expansion notes below for the record.
 
 1. **V1–V10 voltage inputs**: 10 additional aux voltage channels at
    documented scaling — useful for measuring contactor/link voltages
