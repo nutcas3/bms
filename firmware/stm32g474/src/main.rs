@@ -38,6 +38,16 @@ mod firmware {
         Channel::new();
     static CAN_TX_JOBS: Channel<CriticalSectionRawMutex, CanJob, 8> = Channel::new();
     static HOST_COMMANDS: Channel<CriticalSectionRawMutex, BmsCommand, 4> = Channel::new();
+    /// Encoded 32-byte persistence records handed from the engine task to
+    /// the persistence task. Capacity 2 with try_send drop policy: a newer
+    /// dirty event always re-triggers, so dropping a stale record only
+    /// loses superseded data.
+    static PERSIST_RECORDS: Channel<CriticalSectionRawMutex, [u8; 32], 2> = Channel::new();
+
+    /// Flash-write counter for wear instrumentation. RAM-only by design:
+    /// persisting the counter would itself cost wear on every write, so
+    /// true wear analysis reads the counter over the debug probe instead.
+    static NVM_WRITE_COUNT: AtomicU32 = AtomicU32::new(0);
 
     /// A queued CAN transmission produced from the engine's frame schedule.
     pub struct CanJob {
@@ -165,27 +175,15 @@ mod firmware {
     }
 
     /// Persistent storage over internal flash using the double-buffered
-    /// CRC-protected records from `bms_core::persist`.
-    ///
-    /// ASSUMPTIONS — must be validated against the exact part before use:
-    /// the STM32G474RE in single-bank mode has 4 KiB pages; the last two
-    /// pages are reserved here. Erase endurance is typically 10k cycles, so
-    /// the write throttle in the persistence task is not optional.
-    // Intentionally not yet instantiated: the flash peripheral hand-off is
-    // wired when the board module lands (plan item 15). The implementation is
-    // compile-checked here so API drift is caught early.
-    #[allow(dead_code)]
+    /// CRC-protected records from `bms_core::persist`. Erase endurance is
+    /// typically 10k cycles per page, so the write throttle in the
+    /// persistence task is not optional.
     mod nvm {
         use bms_core::persist::{RECORD_LEN, encode_record, select_newest};
         use bms_hal::{NonVolatileStore, PersistentState};
         use embassy_stm32::flash::{Blocking, Error as FlashError, Flash};
 
-        /// STM32G474RE flash size is 512 KiB; in single-bank mode pages are
-        /// 2 KiB per the reference manual flash organization. VALIDATE.
-        pub const PAGE_SIZE: usize = 2048;
-        pub const FLASH_BASE: u32 = 0x0800_0000;
-        pub const SLOT_A_OFFSET: u32 = 512 * 1024 - 2 * PAGE_SIZE as u32;
-        pub const SLOT_B_OFFSET: u32 = 512 * 1024 - PAGE_SIZE as u32;
+        use super::board::{NVM_PAGE_SIZE, NVM_SLOT_A_OFFSET, NVM_SLOT_B_OFFSET};
 
         pub struct FlashNvm {
             flash: Flash<'static, Blocking>,
@@ -204,64 +202,92 @@ mod firmware {
 
             fn read_slot(&mut self, offset: u32, out: &mut [u8; RECORD_LEN]) {
                 let mut buffer = [0u8; RECORD_LEN];
-                // Blocking flash reads are simple memory accesses through the
-                // embassy API; failures leave the buffer zeroed, which decodes
-                // as a blank slot and is therefore safe.
-                if self
-                    .flash
-                    .blocking_read(FLASH_BASE + offset, &mut buffer)
-                    .is_err()
-                {
+                // Embassy flash offsets are relative to the flash base.
+                // A failed read leaves the buffer zeroed, which decodes as
+                // a blank slot and is therefore safe.
+                if self.flash.blocking_read(offset, &mut buffer).is_err() {
                     buffer = [0u8; RECORD_LEN];
                 }
                 *out = buffer;
             }
+
+            /// Boot-time read of both slots; returns the newest valid
+            /// decoded state, if any.
+            pub fn read_latest(&mut self) -> Option<PersistentState> {
+                let mut a = [0u8; RECORD_LEN];
+                let mut b = [0u8; RECORD_LEN];
+                self.read_slot(NVM_SLOT_A_OFFSET, &mut a);
+                self.read_slot(NVM_SLOT_B_OFFSET, &mut b);
+                select_newest(&a, &b)
+            }
+
+            /// Writes one already-encoded record into the alternate slot.
+            /// Erase-before-write: a power loss between the two leaves the
+            /// other slot valid, which is the point of the double buffer.
+            pub fn write_slot(&mut self, record: &[u8; RECORD_LEN]) -> Result<(), FlashError> {
+                let offset = if self.write_to_b {
+                    NVM_SLOT_B_OFFSET
+                } else {
+                    NVM_SLOT_A_OFFSET
+                };
+                self.flash.blocking_erase(offset, offset + NVM_PAGE_SIZE)?;
+                self.flash.blocking_write(offset, record)?;
+                self.write_to_b = !self.write_to_b;
+                self.generation = self.generation.wrapping_add(1);
+                Ok(())
+            }
+
+            pub fn generation(&self) -> u32 {
+                self.generation
+            }
+
+            /// Returns the flash object so the boot reader can hand it to
+            /// the write path after the initial read.
+            pub fn into_flash(self) -> Flash<'static, Blocking> {
+                self.flash
+            }
         }
 
+        // Keep the trait import used: the store implementation is exercised
+        // through write_slot/read_latest in the task wiring, and the trait
+        // impl remains for the sim/host reuse path.
         impl NonVolatileStore for FlashNvm {
             type Error = FlashError;
 
             fn load(&mut self) -> Result<PersistentState, Self::Error> {
-                let mut a = [0u8; RECORD_LEN];
-                let mut b = [0u8; RECORD_LEN];
-                self.read_slot(SLOT_A_OFFSET, &mut a);
-                self.read_slot(SLOT_B_OFFSET, &mut b);
-                Ok(select_newest(&a, &b).unwrap_or_default())
+                Ok(self.read_latest().unwrap_or_default())
             }
 
             fn store(&mut self, state: &PersistentState) -> Result<(), Self::Error> {
-                self.generation = self.generation.wrapping_add(1);
                 let mut stamped = state.clone();
-                stamped.fault_generation = self.generation;
+                stamped.fault_generation = self.generation.wrapping_add(1);
                 let record = encode_record(&stamped);
-                let offset = if self.write_to_b {
-                    SLOT_B_OFFSET
-                } else {
-                    SLOT_A_OFFSET
-                };
-                // Erase before write; a power loss between the two leaves the
-                // other slot valid, which is the point of the double buffer.
-                self.flash
-                    .blocking_erase(FLASH_BASE + offset, FLASH_BASE + offset + PAGE_SIZE as u32)?;
-                self.flash.blocking_write(FLASH_BASE + offset, &record)?;
-                self.write_to_b = !self.write_to_b;
-                Ok(())
+                self.write_slot(&record)
             }
         }
     }
 
-    /// Watches the engine's persistence-dirty signal and writes snapshots to
-    /// flash. Writes are throttled to at most one per minute during normal
-    /// operation because flash endurance is finite; a newly latched fault is
-    /// written immediately as a freeze-frame-relevant event.
+    /// Writes encoded persistence records received from the engine task.
+    /// The throttle lives on the engine side (event writes bypass it,
+    /// periodic SoC-drift writes do not); every record that arrives here is
+    /// written immediately because the send-side already decided it is
+    /// worth a flash cycle.
     #[embassy_executor::task]
-    async fn persistence_task() {
-        // NOTE: flash peripheral hand-off into this task requires the
-        // peripheral to be passed at spawn time; wiring is completed when the
-        // board module lands (item 15). The task body is intentionally
-        // minimal until then and documented in plan.md.
+    async fn persistence_task(
+        flash: embassy_stm32::flash::Flash<'static, embassy_stm32::flash::Blocking>,
+    ) {
+        let mut store = nvm::FlashNvm::new(flash);
         loop {
-            Timer::after_millis(60_000).await;
+            let record = PERSIST_RECORDS.receive().await;
+            match store.write_slot(&record) {
+                Ok(()) => {
+                    let count = NVM_WRITE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+                    info!("nvm write {} generation {}", count, store.generation());
+                }
+                Err(_) => {
+                    defmt::error!("nvm write failed");
+                }
+            }
         }
     }
 
@@ -278,10 +304,23 @@ mod firmware {
         }
     }
 
+    /// Minimum interval between periodic persistence writes in
+    /// milliseconds. Fault-event writes bypass this throttle: a latched
+    /// fault is freeze-frame-relevant and must survive a power loss.
+    const PERSIST_PERIODIC_MS: u64 = 60_000;
+
     #[embassy_executor::task]
-    async fn protection_task() {
+    async fn protection_task(restored: Option<bms_hal::PersistentState>) {
         let config = profiles::lfp_16s_48v();
         let mut engine = BmsEngine::new(config).expect("valid BMS configuration");
+        if let Some(state) = restored {
+            engine.import_persistent_state(&state);
+            info!("restored persistent state");
+        } else {
+            info!("no valid persistent state, cold start");
+        }
+        let mut last_persist_ms = 0u64;
+        let mut persist_generation = 0u32;
         loop {
             let frame = MEASUREMENTS.receive().await;
             let mut command = BmsCommand::None;
@@ -289,6 +328,20 @@ mod firmware {
                 command = host_command;
             }
             let output = engine.step(&frame, command, frame.timestamp);
+            if output.persistence_dirty {
+                let now_ms = frame.timestamp.raw();
+                let event_write = output.newest_dtc.is_some();
+                let periodic_due = now_ms.saturating_sub(last_persist_ms) >= PERSIST_PERIODIC_MS;
+                if event_write || periodic_due {
+                    persist_generation = persist_generation.wrapping_add(1);
+                    let state = engine.export_persistent_state(persist_generation);
+                    let record = bms_core::persist::encode_record(&state);
+                    // try_send drop policy is safe: a superseded record is
+                    // worthless once a newer dirty event exists.
+                    PERSIST_RECORDS.try_send(record).ok();
+                    last_persist_ms = now_ms;
+                }
+            }
             CONTACTOR_COMMANDS.send(output.contactor_command).await;
             queue_scheduled_frames(
                 output.frame_schedule,
@@ -498,8 +551,27 @@ mod firmware {
         let led = board.led;
         let contactors = board.contactors;
 
+        // Boot-time persistence read: flash is constructed and read here
+        // in main before the write path takes exclusive ownership inside
+        // the persistence task. The decoded state moves into the engine
+        // task as a plain parameter — no shared mutable state.
+        let flash = embassy_stm32::flash::Flash::new_blocking(p.FLASH);
+        let mut boot_store = nvm::FlashNvm::new(flash);
+        let restored = boot_store.read_latest();
+        match &restored {
+            Some(_) => info!("nvm boot: valid record found"),
+            None => info!("nvm boot: no valid record, cold start"),
+        }
+        info!(
+            "nvm writes so far this run: {}",
+            NVM_WRITE_COUNT.load(Ordering::Relaxed)
+        );
+        // Move the flash object into the write path; reads are done.
+        let flash_for_task = boot_store.into_flash();
+
         spawner.spawn(acquisition_task().expect("acquisition task token"));
-        spawner.spawn(protection_task().expect("protection task token"));
+        spawner.spawn(protection_task(restored).expect("protection task token"));
+        spawner.spawn(persistence_task(flash_for_task).expect("persistence task token"));
         spawner.spawn(
             contactor_task(
                 contactors.negative,

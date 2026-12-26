@@ -1181,3 +1181,120 @@ fn engine_marks_healed_when_fault_clears_before_broadcast() {
         assert_ne!(status & crate::telemetry::DTC_STATUS_HEALED, 0);
     }
 }
+
+fn engine_in_standby() -> (BmsEngine, u64) {
+    let config = profiles::synthetic_test();
+    let cells = config.series_count;
+    let mut engine = BmsEngine::new(config).unwrap();
+    let mut now = 0u64;
+    // Step until SelfTest completes into Standby.
+    for _ in 0..8 {
+        let f = frame(cells, &[3_300; 4], now);
+        engine.step(&f, BmsCommand::None, bms_hal::Milliseconds(now));
+        now += 10;
+    }
+    (engine, now)
+}
+
+#[test]
+fn engine_wakes_from_deep_sleep_on_enable_command() {
+    let (mut engine, mut now) = engine_in_standby();
+    assert_eq!(engine.state(), PackState::Standby);
+    let f = frame(4, &[3_300; 4], now);
+    engine.step(&f, BmsCommand::RequestSleep, bms_hal::Milliseconds(now));
+    assert_eq!(engine.state(), PackState::DeepSleep);
+    now += 10;
+    let f = frame(4, &[3_300; 4], now);
+    engine.step(&f, BmsCommand::RequestEnable, bms_hal::Milliseconds(now));
+    assert_eq!(
+        engine.state(),
+        PackState::Standby,
+        "wake goes through standby, not directly into precharge"
+    );
+    now += 10;
+    // The same enable command at the next tick starts the precharge sequence.
+    let f = frame(4, &[3_300; 4], now);
+    engine.step(&f, BmsCommand::RequestEnable, bms_hal::Milliseconds(now));
+    assert_eq!(engine.state(), PackState::Precharge);
+}
+
+#[test]
+fn engine_wakes_from_deep_sleep_on_charge_command() {
+    let (mut engine, mut now) = engine_in_standby();
+    let f = frame(4, &[3_300; 4], now);
+    engine.step(&f, BmsCommand::RequestSleep, bms_hal::Milliseconds(now));
+    assert_eq!(engine.state(), PackState::DeepSleep);
+    now += 10;
+    let f = frame(4, &[3_300; 4], now);
+    engine.step(&f, BmsCommand::RequestCharge, bms_hal::Milliseconds(now));
+    assert_eq!(engine.state(), PackState::Standby);
+}
+
+#[test]
+fn engine_ignores_non_wake_commands_in_deep_sleep() {
+    // Validated policy: the only valid wake sources are RequestEnable and
+    // RequestCharge (charger detect). Everything else is ignored so noise
+    // on the command channel cannot wake a sleeping pack.
+    let (mut engine, mut now) = engine_in_standby();
+    let f = frame(4, &[3_300; 4], now);
+    engine.step(&f, BmsCommand::RequestSleep, bms_hal::Milliseconds(now));
+    assert_eq!(engine.state(), PackState::DeepSleep);
+    for command in [
+        BmsCommand::None,
+        BmsCommand::ClearFaults,
+        BmsCommand::RequestSleep,
+    ] {
+        now += 10;
+        let f = frame(4, &[3_300; 4], now);
+        engine.step(&f, command, bms_hal::Milliseconds(now));
+        assert_eq!(
+            engine.state(),
+            PackState::DeepSleep,
+            "command {:?} must not wake the pack",
+            command
+        );
+    }
+}
+
+#[test]
+fn engine_cannot_sleep_while_contactors_closing() {
+    // Safety property: sleep is only reachable from Standby. A sleep
+    // request during precharge or active operation is ignored, so the pack
+    // can never enter sleep with contactors closed or closing.
+    let (mut engine, mut now) = engine_in_standby();
+    let f = frame(4, &[3_300; 4], now);
+    engine.step(&f, BmsCommand::RequestEnable, bms_hal::Milliseconds(now));
+    assert_eq!(engine.state(), PackState::Precharge);
+    now += 10;
+    let f = frame(4, &[3_300; 4], now);
+    engine.step(&f, BmsCommand::RequestSleep, bms_hal::Milliseconds(now));
+    assert_ne!(
+        engine.state(),
+        PackState::DeepSleep,
+        "sleep request during precharge must be ignored"
+    );
+}
+
+#[test]
+fn engine_zeroes_limits_and_opens_contactors_in_deep_sleep() {
+    let (mut engine, now) = engine_in_standby();
+    let f = frame(4, &[3_300; 4], now);
+    let output = engine.step(&f, BmsCommand::RequestSleep, bms_hal::Milliseconds(now));
+    assert_eq!(output.state, PackState::DeepSleep);
+    assert!(
+        !output.contactor_command.negative_closed
+            && !output.contactor_command.precharge_closed
+            && !output.contactor_command.main_positive_closed,
+        "all contactors open in deep sleep"
+    );
+    assert_eq!(
+        output.telemetry.power_limits.charge.raw(),
+        0,
+        "CCL zeroed while asleep"
+    );
+    assert_eq!(
+        output.telemetry.power_limits.discharge.raw(),
+        0,
+        "DCL zeroed while asleep"
+    );
+}

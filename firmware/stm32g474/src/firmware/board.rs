@@ -127,3 +127,23 @@ pub const MAIN_DRIVE: ContactorDrive = ContactorDrive {
     pull_in_ms: 150,
     hold_percent: 45,
 };
+
+/// NVM layout constants for the double-buffered persistent-state slots.
+/// Validated against the embassy-stm32 generated chip metadata for
+/// stm32g474re with the `single-bank` feature: flash is 512 KiB and the
+/// erase granularity (page size in single-bank mode) is 4 KiB. Embassy
+/// flash APIs take offsets relative to the flash base, so these constants
+/// are plain offsets.
+pub const NVM_FLASH_SIZE: u32 = 512 * 1024;
+pub const NVM_PAGE_SIZE: u32 = 4096;
+pub const NVM_SLOT_A_OFFSET: u32 = NVM_FLASH_SIZE - 2 * NVM_PAGE_SIZE;
+pub const NVM_SLOT_B_OFFSET: u32 = NVM_FLASH_SIZE - NVM_PAGE_SIZE;
+
+const _: () = assert!(
+    NVM_SLOT_A_OFFSET % NVM_PAGE_SIZE == 0 && NVM_SLOT_B_OFFSET % NVM_PAGE_SIZE == 0,
+    "NVM slots must be page-aligned"
+);
+const _: () = assert!(
+    NVM_SLOT_B_OFFSET + NVM_PAGE_SIZE <= NVM_FLASH_SIZE,
+    "NVM slots must fit inside flash"
+);

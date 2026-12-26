@@ -248,6 +248,13 @@ impl BmsEngine {
         if self.state == PackState::FaultLatched || self.faults.prevents_closure() {
             limits = PowerLimits::ZERO;
         }
+        // A sleeping pack advertises zero capability: the contactors are
+        // open by construction (DeepSleep is only reachable from Standby,
+        // whose sequencer never enables closure) and the zeroed limits
+        // tell any listener the pack is offline rather than merely idle.
+        if self.state == PackState::DeepSleep {
+            limits = PowerLimits::ZERO;
+        }
         let mut all_faults = self.faults.active;
         all_faults.0 |= self.faults.latched.0;
         let balancing_mask =
