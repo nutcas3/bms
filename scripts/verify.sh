@@ -11,6 +11,14 @@ cd "$(dirname "$0")/.."
 echo "==> cargo fmt --check"
 cargo fmt --all -- --check
 
+echo "==> file size limit (600 lines)"
+OVERSIZED=$(find crates drivers firmware src -name "*.rs" | xargs wc -l 2>/dev/null | awk '$1 > 600 && $2 != "total" {print $2 " (" $1 " lines)"}')
+if [ -n "$OVERSIZED" ]; then
+    echo "error: files exceeding the 600-line rule:"
+    echo "$OVERSIZED"
+    exit 1
+fi
+
 echo "==> cargo test --workspace"
 cargo test --workspace
 

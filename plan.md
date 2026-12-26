@@ -7,7 +7,12 @@ Last updated: 2026-12-26 (full rewrite, status synchronized with code)
 commits stay local-only.
 
 This file combines the implementation plan with the external references found
-during research. It is organized around the local directories:
+during research.
+
+**Project rule (enforced by `scripts/verify.sh`)**: no source file may exceed
+600 lines. Split drivers into codec/commands/protection modules, test suites
+into topic files under `tests/`, and firmware into task modules. See
+`AGENTS.md`. It is organized around the local directories:
 
 - `crates/bms-hal` — portable fixed-point types and hardware traits
 - `crates/bms-core` — state machine, protection, contactor sequencing, estimation, balancing, telemetry, diagnostics, charger profiles, persistence
