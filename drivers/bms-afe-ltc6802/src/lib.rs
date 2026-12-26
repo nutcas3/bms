@@ -185,17 +185,72 @@ pub fn encode_threshold_24mv(mv: u16) -> u8 {
     ((mv as u32 + 12) / 24).min(255) as u8
 }
 
+/// Device variant. The two members of the family have incompatible serial
+/// architectures, validated against the LTC6802-1/-2 datasheets:
+///
+/// - `Dash1`: level-shifted daisy chain. Commands are single broadcast
+///   bytes; chained devices act as one long shift register. On reads, data
+///   arrives bottom-device-first with each device's register group followed
+///   by its own PEC byte. On writes, data must be sent top-device-first
+///   (the stream shifts up the stack). Writes carry no PEC.
+/// - `Dash2`: parallel bus with 4-bit address pins (A0-A3, up to 16
+///   devices). Addressed commands are two bytes: `0x80 | address` then the
+///   command byte. Broadcast commands are the single command byte alone.
+///   Broadcast reads must NOT be used in the parallel configuration.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Ltc6802Variant {
+    Dash1,
+    Dash2,
+}
+
+/// Encodes the LTC6802-2 addressed-command first byte: datasheet network
+/// layer specifies 4 bits of value 1000 followed by the 4 address bits.
+pub const fn dash2_address_byte(address: u8) -> u8 {
+    0x80 | (address & 0x0F)
+}
+
+/// Maximum boards supported by the chain driver. The -2 parallel bus
+/// allows 16 addresses; 8 keeps chain buffers small and covers realistic
+/// pack sizes for this legacy family.
+pub const MAX_CHAIN: usize = 8;
+
+/// Bytes per device in a chain read of the cell group: 18 data + 1 PEC.
+pub const CELL_GROUP_PEC_BYTES: usize = CELL_REGISTER_BYTES + 1;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Ltc6802Error<SPIE> {
+    Spi(SPIE),
+    /// Packet-error-code verification failed on a register-group read.
+    Pec,
+    /// Config readback after a write differs from what was written.
+    ConfigMismatch {
+        byte_index: usize,
+    },
+}
+
+impl<SPIE> From<SPIE> for Ltc6802Error<SPIE> {
+    fn from(error: SPIE) -> Self {
+        Ltc6802Error::Spi(error)
+    }
+}
+
 pub struct Ltc6802<SPI> {
     spi: SPI,
+    variant: Ltc6802Variant,
+    /// Logical address 0-15, only meaningful for `Dash2` devices.
     pub address: u8,
     pub uv_mv: u16,
     pub ov_mv: u16,
 }
 
 impl<SPI> Ltc6802<SPI> {
-    pub fn new(spi: SPI, address: u8) -> Self {
+    /// Creates a driver for one device. `address` is the logical A0-A3 pin
+    /// address for the -2; pass 0 for a -1 (the daisy-chain variant has no
+    /// addressing — use `Ltc6802Chain` for stacked -1 configurations).
+    pub fn new(spi: SPI, variant: Ltc6802Variant, address: u8) -> Self {
         Self {
             spi,
+            variant,
             address,
             uv_mv: 3_000,
             ov_mv: 4_200,
@@ -211,6 +266,16 @@ impl<SPI> Ltc6802<SPI> {
     pub fn release(self) -> SPI {
         self.spi
     }
+
+    /// Command framing for this device: -2 addressed commands are the
+    /// address byte followed by the command byte; -1 and broadcast traffic
+    /// is the command byte alone.
+    fn command_bytes(&self, command: u8) -> ([u8; 2], usize) {
+        match self.variant {
+            Ltc6802Variant::Dash1 => ([command, 0], 1),
+            Ltc6802Variant::Dash2 => ([dash2_address_byte(self.address), command], 2),
+        }
+    }
 }
 
 impl<SPI> Ltc6802<SPI>
@@ -219,60 +284,322 @@ where
 {
     pub fn start_cell_conversion(&mut self, discharge_permitted: bool) -> Result<(), SPI::Error> {
         let command = if discharge_permitted { STCVDC } else { STCVAD };
-        self.spi.write(&[self.address, command])
+        let (bytes, len) = self.command_bytes(command);
+        self.spi.write(&bytes[..len])
+    }
+
+    /// Starts the open-wire conversion, which connects the internal 100 uA
+    /// current sources during measurement. Datasheet algorithm: compare
+    /// these readings against a normal conversion; see [`detect_open_wires`].
+    /// With capacitors larger than 0.1 uF on a pin the command may need to
+    /// be repeated several times before the delta reaches the 200 mV
+    /// detection threshold.
+    pub fn start_open_wire_conversion(&mut self) -> Result<(), SPI::Error> {
+        let (bytes, len) = self.command_bytes(STOWAD);
+        self.spi.write(&bytes[..len])
     }
 
     pub fn write_config(&mut self, discharge_bits: u16) -> Result<(), SPI::Error> {
         let config = encode_config(discharge_bits, self.uv_mv, self.ov_mv);
+        let (cmd, cmd_len) = self.command_bytes(WRCFG);
         let mut frame = [0u8; 8];
-        frame[0] = self.address;
+        frame[..cmd_len].copy_from_slice(&cmd[..cmd_len]);
+        frame[cmd_len..cmd_len + 6].copy_from_slice(&config);
+        self.spi.write(&frame[..cmd_len + 6])
+    }
+
+    /// Writes the configuration and verifies it with a readback — the
+    /// standard broken-device/stuck-bit detection on this family. Must not
+    /// run while an A/D conversion is in progress: the datasheet documents
+    /// reads returning 0xFF in that window, which would be misreported as
+    /// a mismatch.
+    pub fn write_config_verified(
+        &mut self,
+        discharge_bits: u16,
+    ) -> Result<(), Ltc6802Error<SPI::Error>> {
+        self.write_config(discharge_bits)?;
+        let expected = encode_config(discharge_bits, self.uv_mv, self.ov_mv);
+        let readback = self.read_config()?;
+        for (index, (want, got)) in expected.iter().zip(readback.iter()).enumerate() {
+            if want != got {
+                return Err(Ltc6802Error::ConfigMismatch { byte_index: index });
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the cell registers with PEC verification. The datasheet
+    /// documents that cells read as 0xFFF while an A/D conversion is in
+    /// progress; callers polling right after starting a conversion should
+    /// treat all-0xFFF readings as not-ready rather than valid data (0xFFF
+    /// would otherwise decode as a physically impossible ~6.1 V cell).
+    pub fn read_cell_voltages(
+        &mut self,
+    ) -> Result<[MilliVolts; CELLS_PER_BOARD], Ltc6802Error<SPI::Error>> {
+        let (cmd, cmd_len) = self.command_bytes(RDCV);
+        let mut data = [0u8; CELL_GROUP_PEC_BYTES];
+        self.spi
+            .transaction(&mut [
+                Operation::Write(&cmd[..cmd_len]),
+                Operation::Read(&mut data),
+            ])
+            .map_err(Ltc6802Error::Spi)?;
+        verify_pec(&data[..CELL_REGISTER_BYTES], data[CELL_REGISTER_BYTES])?;
+        let mut voltages = [MilliVolts::ZERO; CELLS_PER_BOARD];
+        debug_assert!(decode_cell_voltages(&data[..CELL_REGISTER_BYTES], &mut voltages).is_ok());
+        Ok(voltages)
+    }
+
+    /// Reads the configuration register back with PEC verification.
+    pub fn read_config(&mut self) -> Result<[u8; 6], Ltc6802Error<SPI::Error>> {
+        let (cmd, cmd_len) = self.command_bytes(RDCFG);
+        let mut data = [0u8; 7];
+        self.spi
+            .transaction(&mut [
+                Operation::Write(&cmd[..cmd_len]),
+                Operation::Read(&mut data),
+            ])
+            .map_err(Ltc6802Error::Spi)?;
+        verify_pec(&data[..6], data[6])?;
+        let mut out = [0u8; 6];
+        out.copy_from_slice(&data[..6]);
+        Ok(out)
+    }
+
+    pub fn read_temperatures(
+        &mut self,
+    ) -> Result<[MilliVolts; TEMPS_PER_BOARD], Ltc6802Error<SPI::Error>> {
+        let (cmd, cmd_len) = self.command_bytes(RDTMP);
+        let mut data = [0u8; TEMP_REGISTER_BYTES + 1];
+        self.spi
+            .transaction(&mut [
+                Operation::Write(&cmd[..cmd_len]),
+                Operation::Read(&mut data),
+            ])
+            .map_err(Ltc6802Error::Spi)?;
+        verify_pec(&data[..TEMP_REGISTER_BYTES], data[TEMP_REGISTER_BYTES])?;
+        let mut out = [MilliVolts::ZERO; TEMPS_PER_BOARD];
+        debug_assert!(decode_temperatures(&data[..TEMP_REGISTER_BYTES], &mut out).is_ok());
+        Ok(out)
+    }
+
+    pub fn read_flags(&mut self) -> Result<CellFlags, Ltc6802Error<SPI::Error>> {
+        let (cmd, cmd_len) = self.command_bytes(RDFLG);
+        let mut data = [0u8; FLAG_REGISTER_BYTES + 1];
+        self.spi
+            .transaction(&mut [
+                Operation::Write(&cmd[..cmd_len]),
+                Operation::Read(&mut data),
+            ])
+            .map_err(Ltc6802Error::Spi)?;
+        verify_pec(&data[..FLAG_REGISTER_BYTES], data[FLAG_REGISTER_BYTES])?;
+        Ok(decode_flags(&data[..FLAG_REGISTER_BYTES]))
+    }
+}
+
+/// PEC verification helper: the datasheet specifies the PEC is calculated
+/// over all bits of a register group in the order they are read.
+pub fn verify_pec<SPIE>(data: &[u8], pec: u8) -> Result<(), Ltc6802Error<SPIE>> {
+    if pec8(data) == pec {
+        Ok(())
+    } else {
+        Err(Ltc6802Error::Pec)
+    }
+}
+
+/// Detects open sense wires by comparing a normal conversion against an
+/// open-wire conversion, implementing the datasheet algorithm exactly:
+///
+/// (1) convert with STCVAD, read into `cells_normal`; (2) convert with
+/// STOWAD (100 uA current sources active), read into `cells_openwire`;
+/// (3) for each pin CN with N in 1..=11: if cell B(N+1) — array index N —
+/// reads at least +200 mV higher with the current sources on, pin CN is
+/// open. Bit N of the returned mask marks pin CN. Bits 0 (bottom/V-) and
+/// 12 (top) are never set: the top pin needs the sum-of-cells comparison
+/// against an auxiliary pack measurement, which the acquisition layer owns
+/// because the codec has no access to that measurement.
+pub fn detect_open_wires(
+    cells_normal: &[MilliVolts; CELLS_PER_BOARD],
+    cells_openwire: &[MilliVolts; CELLS_PER_BOARD],
+) -> u16 {
+    const DELTA_THRESHOLD_MV: i32 = 200;
+    let mut mask = 0u16;
+    for n in 1..=11usize {
+        let delta = cells_openwire[n].raw() - cells_normal[n].raw();
+        if delta >= DELTA_THRESHOLD_MV {
+            mask |= 1 << n;
+        }
+    }
+    mask
+}
+
+/// Multi-board chain driver. Construction determines the architecture:
+///
+/// - `Dash1` chain: boards are positional in the level-shifted daisy chain,
+///   board 0 = bottom (nearest the host SPI). No addresses exist.
+/// - `Dash2` parallel bus: each board has a logical A0-A3 address; all
+///   share one SPI chip select. Broadcast conversion/writes reach all
+///   boards simultaneously; reads are addressed per board.
+pub struct Ltc6802Chain<SPI> {
+    spi: SPI,
+    variant: Ltc6802Variant,
+    count: usize,
+    addresses: [u8; MAX_CHAIN],
+    uv_mv: u16,
+    ov_mv: u16,
+}
+
+impl<SPI> Ltc6802Chain<SPI> {
+    /// Creates a positional daisy chain of `count` LTC6802-1 devices.
+    pub fn new_dash1(spi: SPI, count: usize) -> Self {
+        debug_assert!((1..=MAX_CHAIN).contains(&count));
+        Self {
+            spi,
+            variant: Ltc6802Variant::Dash1,
+            count,
+            addresses: [0; MAX_CHAIN],
+            uv_mv: 3_000,
+            ov_mv: 4_200,
+        }
+    }
+
+    /// Creates a parallel bus of addressed LTC6802-2 devices.
+    pub fn new_dash2(spi: SPI, addresses: &[u8]) -> Self {
+        debug_assert!(!addresses.is_empty() && addresses.len() <= MAX_CHAIN);
+        let mut stored = [0u8; MAX_CHAIN];
+        stored[..addresses.len()].copy_from_slice(addresses);
+        Self {
+            spi,
+            variant: Ltc6802Variant::Dash2,
+            count: addresses.len(),
+            addresses: stored,
+            uv_mv: 3_000,
+            ov_mv: 4_200,
+        }
+    }
+
+    pub fn with_thresholds(mut self, uv_mv: u16, ov_mv: u16) -> Self {
+        self.uv_mv = uv_mv;
+        self.ov_mv = ov_mv;
+        self
+    }
+
+    pub fn release(self) -> SPI {
+        self.spi
+    }
+
+    pub fn board_count(&self) -> usize {
+        self.count
+    }
+}
+
+impl<SPI> Ltc6802Chain<SPI>
+where
+    SPI: SpiDevice,
+{
+    /// Starts conversion on every board simultaneously with a single
+    /// broadcast command — the datasheet-documented benefit of the
+    /// broadcast mechanism is synchronized sampling across the stack.
+    pub fn start_chain_conversion(&mut self, discharge_permitted: bool) -> Result<(), SPI::Error> {
+        let command = if discharge_permitted { STCVDC } else { STCVAD };
+        self.spi.write(&[command])
+    }
+
+    /// Writes the same configuration to every board with one broadcast
+    /// transaction. For the -1 the single byte stream shifts up the chain
+    /// so each device receives the same data; for the -2 all devices on
+    /// the parallel bus latch the broadcast simultaneously.
+    pub fn broadcast_write_config(&mut self, discharge_bits: u16) -> Result<(), SPI::Error> {
+        let config = encode_config(discharge_bits, self.uv_mv, self.ov_mv);
+        let mut frame = [0u8; 1 + 6 * MAX_CHAIN];
+        frame[0] = WRCFG;
+        for board in 0..self.count {
+            frame[1 + board * 6..1 + (board + 1) * 6].copy_from_slice(&config);
+        }
+        self.spi.write(&frame[..1 + self.count * 6])
+    }
+
+    /// Writes per-board configurations to a -1 daisy chain. Datasheet
+    /// serial-command examples: the byte stream must be ordered
+    /// top-device-first because writes shift up the stack. `configs` is
+    /// indexed in logical order (0 = bottom); the inversion happens here.
+    /// -2 parallel buses cannot broadcast distinct data; use per-board
+    /// addressed writes through `write_config_addressed` instead.
+    pub fn write_configs_dash1(&mut self, configs: &[[u8; 6]]) -> Result<(), SPI::Error> {
+        debug_assert_eq!(self.variant, Ltc6802Variant::Dash1);
+        debug_assert_eq!(configs.len(), self.count);
+        let mut frame = [0u8; 1 + 6 * MAX_CHAIN];
+        frame[0] = WRCFG;
+        for (logical, config) in configs.iter().enumerate().take(self.count) {
+            // Logical board 0 is the bottom device, which is written LAST
+            // in the wire stream.
+            let wire_slot = self.count - 1 - logical;
+            frame[1 + wire_slot * 6..1 + (wire_slot + 1) * 6].copy_from_slice(config);
+        }
+        self.spi.write(&frame[..1 + self.count * 6])
+    }
+
+    /// Addressed write to one board of a -2 parallel bus.
+    pub fn write_config_addressed(
+        &mut self,
+        address: u8,
+        discharge_bits: u16,
+    ) -> Result<(), SPI::Error> {
+        debug_assert_eq!(self.variant, Ltc6802Variant::Dash2);
+        let config = encode_config(discharge_bits, self.uv_mv, self.ov_mv);
+        let mut frame = [0u8; 8];
+        frame[0] = dash2_address_byte(address);
         frame[1] = WRCFG;
         frame[2..].copy_from_slice(&config);
         self.spi.write(&frame)
     }
 
-    /// Reads the cell registers. The datasheet documents that cells read as
-    /// 0xFFF while an A/D conversion is in progress; callers polling right
-    /// after starting a conversion should treat all-0xFFF readings as
-    /// not-ready rather than valid data (0xFFF would otherwise decode as a
-    /// physically impossible ~6.1 V cell).
-    pub fn read_cell_voltages(&mut self) -> Result<[MilliVolts; CELLS_PER_BOARD], SPI::Error> {
-        let command = [self.address, RDCV];
-        let mut data = [0u8; CELL_REGISTER_BYTES];
-        self.spi
-            .transaction(&mut [Operation::Write(&command), Operation::Read(&mut data)])?;
-        let mut voltages = [MilliVolts::ZERO; CELLS_PER_BOARD];
-        debug_assert!(decode_cell_voltages(&data, &mut voltages).is_ok());
-        Ok(voltages)
-    }
-
-    /// Reads the configuration register back. Comparing the readback against
-    /// the intended configuration is the standard way to detect a broken
-    /// device or stuck SPI bits on this legacy family, which has no PEC.
-    pub fn read_config(&mut self) -> Result<[u8; 6], SPI::Error> {
-        let command = [self.address, RDCFG];
-        let mut data = [0u8; 6];
-        self.spi
-            .transaction(&mut [Operation::Write(&command), Operation::Read(&mut data)])?;
-        Ok(data)
-    }
-
-    pub fn read_temperatures(&mut self) -> Result<[MilliVolts; TEMPS_PER_BOARD], SPI::Error> {
-        let command = [self.address, RDTMP];
-        let mut data = [0u8; TEMP_REGISTER_BYTES];
-        self.spi
-            .transaction(&mut [Operation::Write(&command), Operation::Read(&mut data)])?;
-        let mut out = [MilliVolts::ZERO; TEMPS_PER_BOARD];
-        debug_assert!(decode_temperatures(&data, &mut out).is_ok());
-        Ok(out)
-    }
-
-    pub fn read_flags(&mut self) -> Result<CellFlags, SPI::Error> {
-        let command = [self.address, RDFLG];
-        let mut data = [0u8; FLAG_REGISTER_BYTES];
-        self.spi
-            .transaction(&mut [Operation::Write(&command), Operation::Read(&mut data)])?;
-        Ok(decode_flags(&data))
+    /// Reads all boards' cell voltages with per-board PEC verification.
+    /// `out` is indexed logically: board 0 first (bottom of the -1 chain,
+    /// or the first address passed at construction for the -2). Returns
+    /// the number of boards read.
+    ///
+    /// -1 wire order validated against the datasheet serial-command
+    /// examples: bottom device data first, 18 bytes + 1 PEC per device,
+    /// then progressively higher devices. Since logical order equals wire
+    /// order for reads, no inversion is applied — the shift-register
+    /// reversal only affects writes.
+    pub fn read_all_cell_voltages(
+        &mut self,
+        out: &mut [[MilliVolts; CELLS_PER_BOARD]; MAX_CHAIN],
+    ) -> Result<usize, Ltc6802Error<SPI::Error>> {
+        match self.variant {
+            Ltc6802Variant::Dash1 => {
+                let mut wire = [0u8; MAX_CHAIN * CELL_GROUP_PEC_BYTES];
+                let len = self.count * CELL_GROUP_PEC_BYTES;
+                self.spi
+                    .transaction(&mut [
+                        Operation::Write(&[RDCV]),
+                        Operation::Read(&mut wire[..len]),
+                    ])
+                    .map_err(Ltc6802Error::Spi)?;
+                for (board, slot) in out.iter_mut().enumerate().take(self.count) {
+                    let base = board * CELL_GROUP_PEC_BYTES;
+                    let data = &wire[base..base + CELL_REGISTER_BYTES];
+                    verify_pec(data, wire[base + CELL_REGISTER_BYTES])?;
+                    decode_cell_voltages(data, slot).map_err(|_| Ltc6802Error::Pec)?;
+                }
+                Ok(self.count)
+            }
+            Ltc6802Variant::Dash2 => {
+                for (board, slot) in out.iter_mut().enumerate().take(self.count) {
+                    let command = [dash2_address_byte(self.addresses[board]), RDCV];
+                    let mut data = [0u8; CELL_GROUP_PEC_BYTES];
+                    self.spi
+                        .transaction(&mut [Operation::Write(&command), Operation::Read(&mut data)])
+                        .map_err(Ltc6802Error::Spi)?;
+                    verify_pec(&data[..CELL_REGISTER_BYTES], data[CELL_REGISTER_BYTES])?;
+                    decode_cell_voltages(&data[..CELL_REGISTER_BYTES], slot)
+                        .map_err(|_| Ltc6802Error::Pec)?;
+                }
+                Ok(self.count)
+            }
+        }
     }
 }
 
@@ -280,7 +607,7 @@ impl<SPI> CellMonitorBlocking for Ltc6802<SPI>
 where
     SPI: SpiDevice,
 {
-    type Error = SPI::Error;
+    type Error = Ltc6802Error<SPI::Error>;
 
     fn read_measurements(&mut self, frame: &mut MeasurementFrame) -> Result<(), Self::Error> {
         frame.cells.clear();
@@ -297,6 +624,7 @@ where
 
     fn apply_balancing_mask(&mut self, mask: &CellBalancingMask) -> Result<(), Self::Error> {
         self.write_config(discharge_bits(mask.iter()))
+            .map_err(Ltc6802Error::Spi)
     }
 }
 
@@ -335,9 +663,17 @@ mod tests {
     }
 
     #[test]
+    fn dash2_address_encoding_places_nibble_below_1000_pattern() {
+        assert_eq!(dash2_address_byte(0), 0x80);
+        assert_eq!(dash2_address_byte(5), 0x85);
+        assert_eq!(dash2_address_byte(15), 0x8F);
+        // Out-of-range high bits are masked off.
+        assert_eq!(dash2_address_byte(0xF5), 0x85);
+    }
+
+    #[test]
     fn decodes_packed_twelve_bit_cells() {
         let mut data = [0u8; CELL_REGISTER_BYTES];
-        // cell0 raw 2000 (3000 mV), cell1 raw 2200 (3300 mV)
         data[0] = (2000 & 0xff) as u8;
         data[1] = ((2000 >> 8) as u8 & 0x0f) | (((2200 & 0x0f) as u8) << 4);
         data[2] = (2200 >> 4) as u8;
@@ -352,11 +688,30 @@ mod tests {
         assert_eq!(discharge_bits([true, false, true]), 0b101);
     }
 
+    /// SPI mock that answers reads from a scripted byte stream and records
+    /// writes. When `auto_pec` is set the final byte of every read is
+    /// replaced with the correct PEC of the preceding bytes, modelling a
+    /// healthy device; tests for PEC failures flip it off.
     struct MockSpi {
         transactions: usize,
-        read_fill: [u8; CELL_REGISTER_BYTES],
-        last_write: [u8; 16],
-        last_write_len: usize,
+        read_fill: [u8; 192],
+        auto_pec: bool,
+        writes: [u8; 64],
+        write_len: usize,
+        write_count: usize,
+    }
+
+    impl MockSpi {
+        fn new() -> Self {
+            Self {
+                transactions: 0,
+                read_fill: [0; 192],
+                auto_pec: true,
+                writes: [0; 64],
+                write_len: 0,
+                write_count: 0,
+            }
+        }
     }
 
     impl embedded_hal::spi::ErrorType for MockSpi {
@@ -369,12 +724,16 @@ mod tests {
             for operation in operations {
                 match operation {
                     Operation::Write(data) => {
-                        self.last_write_len = data.len().min(self.last_write.len());
-                        self.last_write[..self.last_write_len]
-                            .copy_from_slice(&data[..self.last_write_len]);
+                        self.write_count += 1;
+                        self.write_len = data.len().min(self.writes.len());
+                        self.writes[..self.write_len].copy_from_slice(&data[..self.write_len]);
                     }
                     Operation::Read(data) => {
                         data.copy_from_slice(&self.read_fill[..data.len()]);
+                        if self.auto_pec && !data.is_empty() {
+                            let last = data.len() - 1;
+                            data[last] = pec8(&data[..last]);
+                        }
                     }
                     _ => {}
                 }
@@ -383,29 +742,197 @@ mod tests {
         }
     }
 
+    /// Fills a script buffer with one board's cell data: cell0 = 3000 mV,
+    /// cell1 = 3300 mV at the given byte offset.
+    fn script_cells(buf: &mut [u8], offset: usize) {
+        buf[offset] = (2000 & 0xff) as u8;
+        buf[offset + 1] = ((2000 >> 8) as u8 & 0x0f) | (((2200 & 0x0f) as u8) << 4);
+        buf[offset + 2] = (2200 >> 4) as u8;
+    }
+
     #[test]
     fn cell_voltage_read_is_one_chip_select_transaction() {
-        let mut read_fill = [0u8; CELL_REGISTER_BYTES];
-        read_fill[0] = (2000 & 0xff) as u8;
-        read_fill[1] = ((2000 >> 8) as u8 & 0x0f) | (((2200 & 0x0f) as u8) << 4);
-        read_fill[2] = (2200 >> 4) as u8;
-        let spi = MockSpi {
-            transactions: 0,
-            read_fill,
-            last_write: [0; 16],
-            last_write_len: 0,
-        };
-        let mut device = Ltc6802::new(spi, 0x80);
+        let mut spi = MockSpi::new();
+        script_cells(&mut spi.read_fill, 0);
+        let mut device = Ltc6802::new(spi, Ltc6802Variant::Dash2, 0);
         let voltages = device.read_cell_voltages().unwrap();
         assert_eq!(voltages[0].raw(), 3_000);
         assert_eq!(voltages[1].raw(), 3_300);
         let spi = device.release();
         assert_eq!(spi.transactions, 1);
-        assert_eq!(&spi.last_write[..spi.last_write_len], &[0x80, RDCV]);
+        assert_eq!(&spi.writes[..spi.write_len], &[0x80, RDCV]);
     }
+
+    #[test]
+    fn dash1_commands_are_single_broadcast_bytes() {
+        let spi = MockSpi::new();
+        let mut device = Ltc6802::new(spi, Ltc6802Variant::Dash1, 0);
+        device.start_cell_conversion(false).unwrap();
+        let spi = device.release();
+        assert_eq!(&spi.writes[..spi.write_len], &[STCVAD]);
+    }
+
+    #[test]
+    fn read_rejects_corrupted_pec() {
+        let mut spi = MockSpi::new();
+        script_cells(&mut spi.read_fill, 0);
+        spi.auto_pec = false; // final byte stays 0, almost certainly wrong
+        spi.read_fill[CELL_REGISTER_BYTES] = 0xAA; // definitely wrong PEC
+        let mut device = Ltc6802::new(spi, Ltc6802Variant::Dash2, 0);
+        assert!(matches!(
+            device.read_cell_voltages(),
+            Err(Ltc6802Error::Pec)
+        ));
+    }
+
+    #[test]
+    fn write_config_verified_accepts_exact_echo() {
+        let mut spi = MockSpi::new();
+        // The read must echo exactly what write_config produces.
+        let config = encode_config(0x0001, 3_000, 4_200);
+        spi.read_fill[..6].copy_from_slice(&config);
+        let mut device = Ltc6802::new(spi, Ltc6802Variant::Dash2, 0);
+        device.write_config_verified(0x0001).unwrap();
+    }
+
+    #[test]
+    fn write_config_verified_detects_echo_mismatch() {
+        let mut spi = MockSpi::new();
+        let mut config = encode_config(0x0001, 3_000, 4_200);
+        config[3] ^= 0xFF; // corrupted echo in byte 3
+        spi.read_fill[..6].copy_from_slice(&config);
+        let mut device = Ltc6802::new(spi, Ltc6802Variant::Dash2, 0);
+        match device.write_config_verified(0x0001) {
+            Err(Ltc6802Error::ConfigMismatch { byte_index }) => assert_eq!(byte_index, 3),
+            other => panic!("expected mismatch, got {:?}", other.is_ok()),
+        }
+    }
+
+    #[test]
+    fn chain_broadcast_write_repeats_config_per_board() {
+        let spi = MockSpi::new();
+        let mut chain = Ltc6802Chain::new_dash1(spi, 3);
+        chain.broadcast_write_config(0x0005).unwrap();
+        let spi = chain.release();
+        let written = &spi.writes[..spi.write_len];
+        let config = encode_config(0x0005, 3_000, 4_200);
+        assert_eq!(written.len(), 1 + 3 * 6);
+        assert_eq!(written[0], WRCFG);
+        for board in 0..3 {
+            assert_eq!(&written[1 + board * 6..1 + (board + 1) * 6], &config);
+        }
+    }
+
+    #[test]
+    fn chain_conversion_is_single_broadcast_regardless_of_size() {
+        let spi = MockSpi::new();
+        let mut chain = Ltc6802Chain::new_dash1(spi, 5);
+        chain.start_chain_conversion(true).unwrap();
+        let spi = chain.release();
+        assert_eq!(&spi.writes[..spi.write_len], &[STCVDC]);
+        assert_eq!(spi.write_count, 1);
+    }
+
+    #[test]
+    fn dash1_per_device_writes_are_top_first_on_the_wire() {
+        let spi = MockSpi::new();
+        let mut chain = Ltc6802Chain::new_dash1(spi, 2);
+        let bottom = [0xB0; 6];
+        let top = [0x70; 6];
+        chain.write_configs_dash1(&[bottom, top]).unwrap();
+        let spi = chain.release();
+        let written = &spi.writes[..spi.write_len];
+        assert_eq!(written[0], WRCFG);
+        // Wire stream: top device's config first, then bottom's.
+        assert_eq!(&written[1..7], &top);
+        assert_eq!(&written[7..13], &bottom);
+    }
+
+    #[test]
+    fn chain_read_bottom_first_needs_no_inversion() {
+        // Two boards: bottom (board 0) cells read 3000/3300, board 1 cells
+        // read zero-filled — distinct enough to detect ordering mistakes.
+        // Per-device PEC bytes are scripted explicitly: each device's
+        // 18-byte group is followed by its own PEC in the wire stream.
+        let mut spi = MockSpi::new();
+        spi.auto_pec = false;
+        script_cells(&mut spi.read_fill, 0); // board 0 first on the wire
+        for board in 0..2 {
+            let base = board * CELL_GROUP_PEC_BYTES;
+            let pec = pec8(&spi.read_fill[base..base + CELL_REGISTER_BYTES]);
+            spi.read_fill[base + CELL_REGISTER_BYTES] = pec;
+        }
+        let mut chain = Ltc6802Chain::new_dash1(spi, 2);
+        let mut out = [[MilliVolts::ZERO; CELLS_PER_BOARD]; MAX_CHAIN];
+        let count = chain.read_all_cell_voltages(&mut out).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(out[0][0].raw(), 3_000, "logical board 0 = bottom");
+        assert_eq!(out[1][0].raw(), 0);
+    }
+
+    #[test]
+    fn dash2_chain_reads_are_addressed_per_board() {
+        let mut spi = MockSpi::new();
+        script_cells(&mut spi.read_fill, 0);
+        let mut chain = Ltc6802Chain::new_dash2(spi, &[3, 7]);
+        let mut out = [[MilliVolts::ZERO; CELLS_PER_BOARD]; MAX_CHAIN];
+        chain.read_all_cell_voltages(&mut out).unwrap();
+        let spi = chain.release();
+        // The last write must be the second board's addressed read command.
+        assert_eq!(&spi.writes[..spi.write_len], &[dash2_address_byte(7), RDCV]);
+    }
+
+    #[test]
+    fn open_wire_detects_positive_200mv_delta_per_datasheet_algorithm() {
+        // Datasheet algorithm: pin CN (N in 1..=11) is open when cell
+        // B(N+1) — array index N — reads >= +200 mV higher with the 100 uA
+        // current sources active. Simulate an open at pin C3: index-3 cell
+        // jumps by 250 mV.
+        let normal = [MilliVolts(3_300); CELLS_PER_BOARD];
+        let mut openwire = [MilliVolts(3_300); CELLS_PER_BOARD];
+        openwire[3] = MilliVolts(3_550);
+        let mask = detect_open_wires(&normal, &openwire);
+        assert_eq!(mask, 1 << 3, "bit 3 marks pin C3 open");
+    }
+
+    #[test]
+    fn open_wire_ignores_small_measurement_differences() {
+        let normal = [MilliVolts(3_300); CELLS_PER_BOARD];
+        let mut openwire = [MilliVolts(3_300); CELLS_PER_BOARD];
+        // IR drop across MUX switches shifts everything slightly; the 200 mV
+        // threshold must tolerate that.
+        for cell in openwire.iter_mut() {
+            *cell = MilliVolts(3_300 + 30);
+        }
+        assert_eq!(detect_open_wires(&normal, &openwire), 0);
+    }
+
+    #[test]
+    fn open_wire_adjacent_breaks_flag_both() {
+        let normal = [MilliVolts(3_300); CELLS_PER_BOARD];
+        let mut openwire = [MilliVolts(3_300); CELLS_PER_BOARD];
+        openwire[4] = MilliVolts(3_600);
+        openwire[5] = MilliVolts(3_550);
+        let mask = detect_open_wires(&normal, &openwire);
+        assert_eq!(mask, (1 << 4) | (1 << 5));
+    }
+
+    #[test]
+    fn open_wire_never_flags_bottom_or_top_pin() {
+        // Index 0 cell (B1) and index 11 cell (B12) deltas must not produce
+        // bits 0/12 even with large deltas: those pins need the
+        // sum-comparison method the codec cannot perform.
+        let normal = [MilliVolts(3_300); CELLS_PER_BOARD];
+        let mut openwire = [MilliVolts(3_300); CELLS_PER_BOARD];
+        openwire[0] = MilliVolts(3_900);
+        openwire[11] = MilliVolts(3_900);
+        let mask = detect_open_wires(&normal, &openwire);
+        assert_eq!(mask & 1, 0);
+        assert_eq!(mask & (1 << 12), 0);
+    }
+
     #[test]
     fn decodes_temperature_channels_with_cell_packing() {
-        // 12-bit raw 2000 -> 3000 mV in the same packing as cell voltages.
         let raw = 2_000u16;
         let data = [(raw & 0xff) as u8, ((raw >> 8) & 0x0f) as u8, 0, 0, 0];
         let mut out = [MilliVolts::ZERO; TEMPS_PER_BOARD];
@@ -420,15 +947,12 @@ mod tests {
         let flags = decode_flags(&data);
         assert_eq!(flags.undervoltage & 1, 1, "bit 0 is C1UV");
         assert_eq!(flags.overvoltage & 1, 1, "bit 1 is C1OV");
-        // Cell 4 (index 3): UV at bit 6, OV at bit 7 of byte 0.
         let flags = decode_flags(&[0xc0, 0x00, 0x00]);
         assert_eq!(flags.undervoltage, 1 << 3);
         assert_eq!(flags.overvoltage, 1 << 3);
-        // Cell 5 (index 4): UV at bit 8 = bit 0 of byte 1.
         let flags = decode_flags(&[0x00, 0x01, 0x00]);
         assert_eq!(flags.undervoltage, 1 << 4);
         assert_eq!(flags.overvoltage, 0);
-        // Cell 12 (index 11): OV at bit 23 = bit 7 of byte 2.
         let flags = decode_flags(&[0x00, 0x00, 0x80]);
         assert_eq!(flags.overvoltage, 1 << 11);
         assert_eq!(decode_flags(&[0, 0]), CellFlags::default());
