@@ -221,3 +221,107 @@ pub fn decode_command_frame(data: &[u8]) -> Option<BmsCommand> {
         _ => None,
     }
 }
+
+/// Inverse of [`decode_command_frame`]: encodes a host command as the
+/// single-byte command payload. Needed so simulation recordings can
+/// represent injected commands exactly as they would arrive on the bus.
+pub fn encode_command_frame(command: BmsCommand) -> Option<[u8; 8]> {
+    let byte = match command {
+        BmsCommand::RequestEnable => CAN_CMD_ENABLE,
+        BmsCommand::RequestShutdown => CAN_CMD_DISABLE,
+        BmsCommand::RequestCharge => CAN_CMD_CHARGE,
+        BmsCommand::ClearFaults => CAN_CMD_CLEAR_FAULTS,
+        BmsCommand::RequestSleep => CAN_CMD_SLEEP,
+        BmsCommand::None => return None,
+    };
+    let mut data = [0u8; 8];
+    data[0] = byte;
+    Some(data)
+}
+
+/// CAN identifier layout shared between firmware and simulation. The
+/// values are the production identifiers; a future board configuration
+/// crate should own them.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CanIdLayout {
+    pub fast: u32,
+    pub slow: u32,
+    pub cell_base: u32,
+    pub charger: u32,
+    pub dtc: u32,
+    pub host_command: u32,
+}
+
+impl Default for CanIdLayout {
+    fn default() -> Self {
+        Self {
+            fast: 0xB000,
+            slow: 0xB001,
+            cell_base: 0xB100,
+            charger: 0x1806_E5F4,
+            dtc: 0xB040,
+            host_command: 0xB020,
+        }
+    }
+}
+
+/// One frame the schedule says to transmit this tick.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ScheduledFrame {
+    pub id: u32,
+    pub data: [u8; 8],
+}
+
+/// Transforms one tick's frame schedule into the concrete CAN frames the
+/// bus would carry. Shared between firmware and simulation so HIL
+/// recordings exercise exactly the production encoding; the closure sink
+/// keeps this dependency-free (no heapless in core) and allocation-free.
+pub fn encode_scheduled_frames(
+    schedule: FrameSchedule,
+    telemetry: &TelemetrySnapshot,
+    measurement: &bms_hal::MeasurementFrame,
+    charger: bms_hal::ChargerCommand,
+    newest_dtc: Option<(u16, u16, u8)>,
+    ids: &CanIdLayout,
+    mut emit: impl FnMut(ScheduledFrame),
+) {
+    if schedule.fast {
+        emit(ScheduledFrame {
+            id: ids.fast,
+            data: encode_fast_frame(telemetry),
+        });
+        if charger.enabled {
+            emit(ScheduledFrame {
+                id: ids.charger,
+                data: charger_command_frame(charger),
+            });
+        }
+    }
+    if schedule.slow {
+        emit(ScheduledFrame {
+            id: ids.slow,
+            data: encode_slow_frame(telemetry),
+        });
+    }
+    if schedule.dtc
+        && let Some((code, occurrence, status)) = newest_dtc
+    {
+        emit(ScheduledFrame {
+            id: ids.dtc,
+            data: encode_dtc_frame(code, occurrence, status),
+        });
+    }
+    if let Some(cell_index) = schedule.cell_index
+        && let Some(cell) = measurement.cells.get(cell_index as usize)
+    {
+        let temp = measurement
+            .temperatures
+            .get(cell_index as usize)
+            .map(|t| t.raw())
+            .unwrap_or(0);
+        emit(ScheduledFrame {
+            id: ids.cell_base + cell_index as u32,
+            data: encode_cell_frame(cell_index, cell.voltage, temp, 0),
+        });
+    }
+}

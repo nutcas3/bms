@@ -88,28 +88,34 @@ pub fn run_scenario(
     run_scenario_with_diagnostics(config, scenario, steps, dt_ms).0
 }
 
-/// Runs a scenario and additionally returns a clone of the engine's
-/// diagnostic log so host tooling can inspect freeze frames after the run.
-pub fn run_scenario_with_diagnostics(
-    config: PackConfig,
+/// Owns the virtual hardware for one scenario run and produces the
+/// per-tick stimulus: measurement frame plus host command. Extracted so
+/// the scenario runner and the HIL recorder drive bit-identical engines;
+/// any stimulus change must happen here, once.
+pub struct ScenarioStimulus {
+    afe: SimulatedAfe,
     scenario: Scenario,
-    steps: usize,
-    dt_ms: u64,
-) -> (Vec<SimulationRow>, bms_core::diagnostics::DiagnosticLog) {
-    let mut pack = VirtualPack::from_config(config.clone());
+    pending_current: i32,
+}
+
+pub fn scenario_stimulus(scenario: Scenario, config: PackConfig) -> ScenarioStimulus {
+    let mut pack = VirtualPack::from_config(config);
     pack.precharge_disabled = scenario == Scenario::PrechargeTimeout;
     if scenario == Scenario::WeldedContactor {
         pack.link_voltage = pack.pack_voltage(0);
         pack.welded_contactor = true;
     }
-    let mut afe = SimulatedAfe::new(pack);
-    let mut engine = BmsEngine::new(config.clone()).expect("valid profile");
-    let mut rows = Vec::new();
-    // DTC broadcasts are sparse edge events; capture them every step and
-    // flush into the next emitted row so sampling never loses one.
-    let mut pending_dtc: Option<(u16, u16, u8)> = None;
-    for step in 0..steps {
-        let now = step as u64 * dt_ms;
+    ScenarioStimulus {
+        afe: SimulatedAfe::new(pack),
+        scenario,
+        pending_current: 0,
+    }
+}
+
+impl ScenarioStimulus {
+    /// Produces the measurement frame and host command for tick `now`.
+    pub fn tick(&mut self, now: u64) -> (bms_hal::MeasurementFrame, BmsCommand) {
+        let scenario = self.scenario;
         let current = match scenario {
             Scenario::ChargeBalancing => -10_000,
             Scenario::NormalDischarge | Scenario::CellUnderVoltage => 15_000,
@@ -129,21 +135,21 @@ pub fn run_scenario_with_diagnostics(
             }
             _ => 0,
         };
-        afe.communication_ok = !(scenario == Scenario::AfeCommunicationLoss && now > 100);
+        self.afe.communication_ok = !(scenario == Scenario::AfeCommunicationLoss && now > 100);
         if scenario == Scenario::CellUnderVoltage
             && now >= 150
-            && let Some(cell) = afe.pack.cells.first_mut()
+            && let Some(cell) = self.afe.pack.cells.first_mut()
         {
             cell.soc = bms_hal::PercentMilli::clamped(1_000);
         }
         if scenario == Scenario::CellOverVoltage
             && now >= 150
-            && let Some(cell) = afe.pack.cells.first_mut()
+            && let Some(cell) = self.afe.pack.cells.first_mut()
         {
             cell.soc = bms_hal::PercentMilli::clamped(100_000);
         }
         if scenario == Scenario::FaultRecovery
-            && let Some(cell) = afe.pack.cells.first_mut()
+            && let Some(cell) = self.afe.pack.cells.first_mut()
         {
             // Overvoltage only between t=100 and t=400 so the recoverable
             // trip must first engage and then clear after the stimulus ends.
@@ -156,22 +162,22 @@ pub fn run_scenario_with_diagnostics(
         if scenario == Scenario::Overtemperature && now > 100 {
             // 850 deci-Celsius (85 C) is far above the balancing and
             // protection thresholds of every profile.
-            afe.pack.temperature_deci_c = 850;
+            self.afe.pack.temperature_deci_c = 850;
         }
         if scenario == Scenario::Undertemperature && now > 100 {
             // -150 deci-Celsius (-15 C) is below every profile's limit.
-            afe.pack.temperature_deci_c = -150;
+            self.afe.pack.temperature_deci_c = -150;
         }
-        afe.invalidate_measurements = scenario == Scenario::InvalidMeasurements && now > 100;
-        afe.open_wire_cell = if scenario == Scenario::OpenWire && now > 100 {
+        self.afe.invalidate_measurements = scenario == Scenario::InvalidMeasurements && now > 100;
+        self.afe.open_wire_cell = if scenario == Scenario::OpenWire && now > 100 {
             Some(1)
         } else {
             None
         };
-        afe.hvil_closed = !(scenario == Scenario::HvilOpen && now > 100);
-        afe.isolation_ok = !(scenario == Scenario::IsolationFault && now > 100);
-        let frame = afe.frame(current, now);
-        let bms_command = if scenario == Scenario::PrechargeBackout && now == 60 {
+        self.afe.hvil_closed = !(scenario == Scenario::HvilOpen && now > 100);
+        self.afe.isolation_ok = !(scenario == Scenario::IsolationFault && now > 100);
+        let frame = self.afe.frame(current, now);
+        let command = if scenario == Scenario::PrechargeBackout && now == 60 {
             // Operator changes their mind in the middle of precharge: the
             // sequencer must back out cleanly instead of welding itself
             // into a half-closed configuration.
@@ -185,9 +191,37 @@ pub fn run_scenario_with_diagnostics(
         } else {
             BmsCommand::None
         };
-        let output = engine.step(&frame, bms_command, Milliseconds(now));
-        let command = output.contactor_command;
-        let output_mask = output.balancing_mask.clone();
+        self.pending_current = current;
+        (frame, command)
+    }
+
+    /// Steps the virtual hardware after the engine output is known.
+    pub fn advance(&mut self, output: &bms_core::EngineOutput, _now: u64, dt_ms: u64) {
+        self.afe.pack.balancing_mask = output.balancing_mask.clone();
+        self.afe
+            .pack
+            .step(output.contactor_command, self.pending_current, dt_ms);
+    }
+}
+
+/// Runs a scenario and additionally returns a clone of the engine's
+/// diagnostic log so host tooling can inspect freeze frames after the run.
+pub fn run_scenario_with_diagnostics(
+    config: PackConfig,
+    scenario: Scenario,
+    steps: usize,
+    dt_ms: u64,
+) -> (Vec<SimulationRow>, bms_core::diagnostics::DiagnosticLog) {
+    let mut engine = BmsEngine::new(config.clone()).expect("valid profile");
+    let mut stimulus = scenario_stimulus(scenario, config);
+    let mut rows = Vec::new();
+    // DTC broadcasts are sparse edge events; capture them every step and
+    // flush into the next emitted row so sampling never loses one.
+    let mut pending_dtc: Option<(u16, u16, u8)> = None;
+    for step in 0..steps {
+        let now = step as u64 * dt_ms;
+        let (frame, command) = stimulus.tick(now);
+        let output = engine.step(&frame, command, Milliseconds(now));
         if output.newest_dtc.is_some() {
             pending_dtc = output.newest_dtc;
         }
@@ -215,8 +249,7 @@ pub fn run_scenario_with_diagnostics(
             });
         }
 
-        afe.pack.balancing_mask = output_mask.clone();
-        afe.pack.step(command, current, dt_ms);
+        stimulus.advance(&output, now, dt_ms);
     }
 
     (rows, engine.diagnostics().clone())

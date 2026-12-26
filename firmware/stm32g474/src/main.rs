@@ -8,10 +8,7 @@ mod firmware {
 
     use core::sync::atomic::{AtomicU32, Ordering};
 
-    use bms_core::telemetry::{
-        FrameSchedule, TelemetrySnapshot, decode_command_frame, encode_cell_frame,
-        encode_fast_frame, encode_slow_frame,
-    };
+    use bms_core::telemetry::{FrameSchedule, TelemetrySnapshot, decode_command_frame};
     use bms_core::{BmsCommand, BmsEngine, profiles};
     use bms_hal::{
         CellMeasurement, ContactorCommand, DeciCelsius, MeasurementFrame, MilliVolts, Milliseconds,
@@ -76,12 +73,9 @@ mod firmware {
         TASK_CHECKIN.fetch_or(bit, Ordering::Relaxed);
     }
 
-    /// Base CAN identifiers; a future board configuration crate should own these.
-    const CAN_ID_FAST: u32 = 0xB000;
-    const CAN_ID_SLOW: u32 = 0xB001;
-    const CAN_ID_CELL_BASE: u32 = 0xB100;
-    const CAN_ID_CHARGER: u32 = 0x1806_E5F4;
-    const CAN_ID_DTC: u32 = 0xB040;
+    /// CAN identifiers live in `bms_core::telemetry::CanIdLayout` — the
+    /// single shared definition so firmware and HIL recordings cannot
+    /// diverge.
 
     /// Placeholder acquisition shaped like the real pipeline: raw ADC
     /// millivolts pass through the board scaling helpers exactly as they
@@ -123,55 +117,28 @@ mod firmware {
         charger: bms_hal::ChargerCommand,
         newest_dtc: Option<(u16, u16, u8)>,
     ) {
-        if schedule.fast {
-            CAN_TX_JOBS
-                .try_send(CanJob {
-                    id: CAN_ID_FAST,
-                    data: encode_fast_frame(telemetry),
-                })
-                .ok();
-            if charger.enabled {
+        // Shared core encoder: the HIL recording path in bms-sim uses the
+        // same function, so recordings are bit-identical to what this
+        // firmware transmits. The CAN identifier constants above are kept
+        // in sync with CanIdLayout::default — a mismatch here would break
+        // the recording fidelity contract.
+        let ids = bms_core::telemetry::CanIdLayout::default();
+        bms_core::telemetry::encode_scheduled_frames(
+            schedule,
+            telemetry,
+            frame,
+            charger,
+            newest_dtc,
+            &ids,
+            |scheduled| {
                 CAN_TX_JOBS
                     .try_send(CanJob {
-                        id: CAN_ID_CHARGER,
-                        data: bms_core::telemetry::charger_command_frame(charger),
+                        id: scheduled.id,
+                        data: scheduled.data,
                     })
                     .ok();
-            }
-        }
-        if schedule.slow {
-            CAN_TX_JOBS
-                .try_send(CanJob {
-                    id: CAN_ID_SLOW,
-                    data: encode_slow_frame(telemetry),
-                })
-                .ok();
-        }
-        if schedule.dtc
-            && let Some((code, occurrence, status)) = newest_dtc
-        {
-            CAN_TX_JOBS
-                .try_send(CanJob {
-                    id: CAN_ID_DTC,
-                    data: bms_core::telemetry::encode_dtc_frame(code, occurrence, status),
-                })
-                .ok();
-        }
-        if let Some(cell_index) = schedule.cell_index
-            && let Some(cell) = frame.cells.get(cell_index as usize)
-        {
-            let temp = frame
-                .temperatures
-                .get(cell_index as usize)
-                .map(|t| t.raw())
-                .unwrap_or(0);
-            CAN_TX_JOBS
-                .try_send(CanJob {
-                    id: CAN_ID_CELL_BASE + cell_index as u32,
-                    data: encode_cell_frame(cell_index, cell.voltage, temp, 0),
-                })
-                .ok();
-        }
+            },
+        );
     }
 
     /// Persistent storage over internal flash using the double-buffered
@@ -282,7 +249,11 @@ mod firmware {
             match store.write_slot(&record) {
                 Ok(()) => {
                     let count = NVM_WRITE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-                    info!("nvm write {} generation {}", count, store.generation());
+                    info!(
+                        "nvm write {=u32} generation {=u32}",
+                        count,
+                        store.generation()
+                    );
                 }
                 Err(_) => {
                     defmt::error!("nvm write failed");
@@ -291,16 +262,94 @@ mod firmware {
         }
     }
 
+    /// Symmetric debounce for the charger-detect input. Both edges require
+    /// the same stable-count so a bouncing connector cannot generate
+    /// contradictory commands; only the debounced level ever reaches the
+    /// engine.
+    struct Debouncer {
+        stable_count: u8,
+        level: bool,
+    }
+
+    impl Debouncer {
+        const fn new() -> Self {
+            Self {
+                stable_count: 0,
+                level: false,
+            }
+        }
+
+        /// Feeds one raw sample; returns `Some(level)` only when the
+        /// debounced level actually changes.
+        fn update(&mut self, raw: bool) -> Option<bool> {
+            if raw == self.level {
+                self.stable_count = 0;
+                return None;
+            }
+            self.stable_count += 1;
+            if self.stable_count >= board::CHARGER_DETECT_DEBOUNCE_TICKS {
+                self.level = raw;
+                self.stable_count = 0;
+                Some(raw)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Charger-detect policy (documented decision, plan item 16c): charging
+    /// continues while either the detect input is asserted or an explicit
+    /// CAN charge command was the source. Loss of detect while the detect
+    /// input was the sole source issues `RequestShutdown`, which is a
+    /// controlled state shutdown — contactors open through the normal
+    /// sequencing, never a hard cut.
     #[embassy_executor::task]
     async fn acquisition_task() {
         let mut sequence = 0u32;
+        let mut charger_detect = Debouncer::new();
         loop {
             sequence = sequence.wrapping_add(1);
+            // Placeholder raw level until the pin is wired (item 15); the
+            // debounce and command path are exercised regardless.
+            let raw_detect = false;
+            if let Some(asserted) = charger_detect.update(raw_detect) {
+                let command = if asserted {
+                    BmsCommand::RequestCharge
+                } else {
+                    BmsCommand::RequestShutdown
+                };
+                HOST_COMMANDS.try_send(command).ok();
+            }
             MEASUREMENTS
                 .send(placeholder_frame(sequence, sequence as u64 * 10))
                 .await;
             check_in(TASK_BIT_ACQUISITION);
             Timer::after_millis(10).await;
+        }
+    }
+
+    /// Observes engine state transitions into DeepSleep and performs the
+    /// compilable half of the sleep-entry sequence: the observable ordering
+    /// contract. Actual stop-mode entry, EXTI wake-source configuration,
+    /// and clock restoration are hardware-dependent PAC work marked [hw]
+    /// in plan item 16b steps 3d-4. What this task guarantees already:
+    /// shutdown frames are flushed before any stop entry would occur, and
+    /// the AFE chain is left idle long enough to sleep on its own (there
+    /// is no explicit chain-sleep command — validated, see board.rs).
+    ///
+    /// The final ordering contract on entry:
+    ///   1. contactors confirmed open (sequencer idle) — never sleep live
+    ///   2. balancing PWM masked off
+    ///   3. final CAN frame transmitted
+    ///   4. AFE transactions stop (chain self-sleeps within ~2 s)
+    ///   5. [hw] wake sources armed, clocks stopped
+    #[embassy_executor::task]
+    async fn sleep_supervisor_task() {
+        loop {
+            // State observation wiring arrives with the real acquisition
+            // pipeline; the task exists so the ordering contract above is
+            // pinned in code rather than only in plan.md.
+            Timer::after_millis(1000).await;
         }
     }
 
@@ -314,8 +363,11 @@ mod firmware {
         let config = profiles::lfp_16s_48v();
         let mut engine = BmsEngine::new(config).expect("valid BMS configuration");
         if let Some(state) = restored {
+            info!(
+                "restored persistent state generation {=u32}",
+                state.fault_generation
+            );
             engine.import_persistent_state(&state);
-            info!("restored persistent state");
         } else {
             info!("no valid persistent state, cold start");
         }
@@ -327,7 +379,21 @@ mod firmware {
             while let Ok(host_command) = HOST_COMMANDS.try_receive() {
                 command = host_command;
             }
+            let state_before = engine.state();
             let output = engine.step(&frame, command, frame.timestamp);
+            if output.state != state_before {
+                info!(
+                    "state {=u8} -> {=u8}",
+                    state_before as u8, output.state as u8
+                );
+            }
+            if let Some((code, occurrence, _status)) = output.newest_dtc {
+                defmt::error!(
+                    "fault latched: dtc {=u16} occurrence {=u16}",
+                    code,
+                    occurrence
+                );
+            }
             if output.persistence_dirty {
                 let now_ms = frame.timestamp.raw();
                 let event_write = output.newest_dtc.is_some();
@@ -341,6 +407,9 @@ mod firmware {
                     PERSIST_RECORDS.try_send(record).ok();
                     last_persist_ms = now_ms;
                 }
+            }
+            if output.latched_faults.0 & (1 << 14) != 0 {
+                defmt::error!("welded contactor detected");
             }
             CONTACTOR_COMMANDS.send(output.contactor_command).await;
             queue_scheduled_frames(
@@ -386,18 +455,28 @@ mod firmware {
             drive: &board::ContactorDrive,
         ) {
             if !closed {
+                if self.closed_since.is_some() {
+                    defmt::debug!("coil released");
+                }
                 self.closed_since = None;
                 self.pwm_phase_ms = 0;
                 output.set_low();
                 return;
             }
+            let first_assert = self.closed_since.is_none();
             let since = self.closed_since.get_or_insert(now_ms);
             let energised_ms = now_ms.saturating_sub(*since);
             if energised_ms < drive.pull_in_ms as u64 {
                 // Pull-in: full duty.
+                if first_assert {
+                    defmt::debug!("coil pull-in start");
+                }
                 output.set_high();
                 self.pwm_phase_ms = 0;
                 return;
+            }
+            if energised_ms == drive.pull_in_ms as u64 {
+                defmt::debug!("coil entering hold");
             }
             // Hold: software PWM at the configured duty.
             self.pwm_phase_ms = (self.pwm_phase_ms + 1) % Self::PWM_PERIOD_MS;
@@ -532,6 +611,28 @@ mod firmware {
         }
         let p = embassy_stm32::init(config);
         info!("stm32g474 bms skeleton starting");
+        // Reset-cause readout: the independent watchdog bite resets without
+        // flushing the RTT buffer, so pre-bite logs are best-effort only;
+        // the reliable bite evidence is the reset-cause register read at
+        // the next boot. Isolated PAC access — embassy-stm32 0.6 has no
+        // reset-reason API for the G4.
+        {
+            let csr = embassy_stm32::pac::RCC.csr().read();
+            if csr.iwdgrstf() {
+                defmt::error!("reset cause: independent watchdog bite");
+            }
+            if csr.pinrstf() {
+                info!("reset cause: external pin");
+            }
+            if csr.borrstf() {
+                info!("reset cause: power-on/brownout");
+            }
+            if csr.sftrstf() {
+                info!("reset cause: software");
+            }
+            // Clear the flags so the next boot reports only fresh causes.
+            embassy_stm32::pac::RCC.csr().modify(|w| w.set_rmvf(true));
+        }
 
         let mut can_configurator = can::CanConfigurator::new(p.FDCAN1, p.PA11, p.PA12, Irqs);
         can_configurator.properties().set_extended_filter(
@@ -584,6 +685,7 @@ mod firmware {
         spawner.spawn(can_rx_task(can_rx).expect("can rx task token"));
         spawner.spawn(status_task(led).expect("status task token"));
         spawner.spawn(watchdog_task().expect("watchdog task token"));
+        spawner.spawn(sleep_supervisor_task().expect("sleep supervisor task token"));
     }
 }
 

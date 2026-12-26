@@ -147,3 +147,30 @@ const _: () = assert!(
     NVM_SLOT_B_OFFSET + NVM_PAGE_SIZE <= NVM_FLASH_SIZE,
     "NVM slots must fit inside flash"
 );
+
+/// Charger-detect / wake input. PIN ASSIGNMENT PENDING (plan item 15a) —
+/// the debounce and command logic in main.rs is complete against this
+/// constant and only the pin number changes once the real pinout lands.
+/// Requirements for the eventual pin: must support EXTI wake from the
+/// chosen stop mode so a charger plug-in can wake a sleeping pack.
+pub const CHARGER_DETECT_PIN_NOTE: &str = "unassigned pending pinout confirmation";
+
+// Keep the documentation constants referenced so they survive dead-code
+// analysis: they are part of the board contract, not dead code.
+const _: &str = CHARGER_DETECT_PIN_NOTE;
+
+/// Charger-detect debounce: the level must be stable for this many
+/// consecutive acquisition ticks (10 ms each) before a command is
+/// generated, symmetric on both edges. 10 ticks = 100 ms.
+pub const CHARGER_DETECT_DEBOUNCE_TICKS: u8 = 10;
+
+/// Sleep-mode policy notes, validated against the ADBMS6830B datasheet:
+/// the AFE chain has no explicit sleep command — devices enter idle after
+/// tIDLE (4.3-6.7 ms) without valid commands and full sleep after tSLEEP
+/// (~2 s). Firmware therefore enters chain sleep by simply stopping SPI
+/// transactions; no driver call is needed or exists. The discharge timer
+/// (DCTO) governs whether PWM balancing continues during extended
+/// low-power states — balancing must be masked off before sleeping.
+pub const AFE_SLEEP_NOTE: &str = "chain sleeps automatically; stop transacting";
+
+const _: &str = AFE_SLEEP_NOTE;

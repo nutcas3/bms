@@ -7,6 +7,7 @@ fn usage() {
     eprintln!("  bms [profile] [scenario] [steps]   run scenario, print CSV rows");
     eprintln!("  bms diag <scenario> [profile]      run scenario, print diagnostic freeze frames");
     eprintln!("  bms faults <hex-bitset>            decode a fault bitset into descriptions");
+    eprintln!("  bms record [--scenario s] [--out f]  record HIL replay CSV (v1 format)");
     eprintln!("profiles:  lfp16 | liion32 | formula-hv | synthetic");
     eprintln!(
         "scenarios: discharge | charge | precharge-timeout | welded-contactor | comms-loss | cell-ov | cell-uv | overtemp | undertemp | overcurrent | charge-overcurrent | invalid | open-wire | hvil | isolation | recovery | precharge-backout"
@@ -52,6 +53,47 @@ fn main() {
                 frame.active_faults.0,
             );
         }
+        return;
+    }
+
+    if first == "record" {
+        let mut scenario_name = "discharge".to_string();
+        let mut out_path = "frames.csv".to_string();
+        let mut rest = args.peekable();
+        while let Some(arg) = rest.next() {
+            match arg.as_str() {
+                "--scenario" => {
+                    if let Some(value) = rest.next() {
+                        scenario_name = value;
+                    }
+                }
+                "--out" => {
+                    if let Some(value) = rest.next() {
+                        out_path = value;
+                    }
+                }
+                other => {
+                    if !other.starts_with("--") {
+                        scenario_name = other.to_string();
+                    }
+                }
+            }
+        }
+        let Some(scenario) = scenario_by_name(&scenario_name) else {
+            eprintln!("unknown scenario: {scenario_name}");
+            usage();
+            std::process::exit(2);
+        };
+        let frames =
+            bms_sim::record_scenario(profile_by_name("synthetic").unwrap(), scenario, 200, 10);
+        let csv = bms_sim::format_timeline(&frames);
+        std::fs::write(&out_path, &csv).expect("write replay csv");
+        println!(
+            "recorded {} frames for scenario {} into {}",
+            frames.len(),
+            scenario_name,
+            out_path
+        );
         return;
     }
 
