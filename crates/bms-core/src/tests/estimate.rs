@@ -25,6 +25,9 @@ fn power_limits_taper_near_voltage_limits() {
 #[test]
 fn parallel_capacity_slows_coulomb_counting_drain() {
     let mut config = profiles::synthetic_test();
+    // Coulomb-counting semantics test: force legacy mode since profiles
+    // default-enable the EKF.
+    config.estimator.ekf = None;
     config.parallel_count = 2;
     let mut estimator = SocEstimator::new(PercentMilli::clamped(50_000));
     let values = [3_300, 3_300, 3_300, 3_300];

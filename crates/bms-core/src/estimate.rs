@@ -1,6 +1,7 @@
 use bms_hal::{MeasurementFrame, MilliAmps, MilliOhms, MilliVolts, Milliseconds, PercentMilli};
 
 use crate::config::{Chemistry, PackConfig};
+use crate::ekf::Ekf;
 use crate::stats::collect;
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -53,6 +54,10 @@ pub struct SocEstimator {
     net_discharge_mas: i64,
     capacity_anchor: Option<(PercentMilli, i64)>,
     measured_capacity_mah: Option<u32>,
+    /// Continuously-correcting Kalman filter state, present when enabled
+    /// in config. Constructed lazily on the first update because the
+    /// constructor receives no config.
+    ekf: Option<Ekf>,
 }
 
 impl SocEstimator {
@@ -70,6 +75,7 @@ impl SocEstimator {
             net_discharge_mas: 0,
             capacity_anchor: None,
             measured_capacity_mah: None,
+            ekf: None,
         }
     }
 
@@ -80,6 +86,9 @@ impl SocEstimator {
     pub fn set_soc(&mut self, soc: PercentMilli) {
         self.soc = PercentMilli::clamped(soc.raw());
         self.integrated_mas = 0;
+        if let Some(ekf) = &mut self.ekf {
+            ekf.force_soc(self.soc.raw() as f32 / 100_000.0);
+        }
     }
 
     pub fn state_of_health(&self, config: &PackConfig) -> StateOfHealth {
@@ -102,6 +111,9 @@ impl SocEstimator {
     pub fn restore_soc(&mut self, soc: PercentMilli) {
         self.soc = soc;
         self.integrated_mas = 0;
+        if let Some(ekf) = &mut self.ekf {
+            ekf.force_soc(self.soc.raw() as f32 / 100_000.0);
+        }
     }
 
     /// Restores persisted lifetime throughput counters (in milliamp-hours).
@@ -134,6 +146,19 @@ impl SocEstimator {
         self.last_update = Some(now);
 
         let current = frame.current.unwrap_or(MilliAmps::ZERO);
+
+        // Lazy EKF construction: the first update with an enabled config
+        // builds the filter at the current SoC estimate.
+        if self.ekf.is_none()
+            && let Some(params) = config.estimator.ekf
+        {
+            self.ekf = Some(Ekf::new(
+                params,
+                config.chemistry,
+                self.soc.raw() as f32 / 100_000.0,
+            ));
+        }
+
         if dt > 0 {
             self.integrated_mas = self
                 .integrated_mas
@@ -148,25 +173,48 @@ impl SocEstimator {
             self.net_discharge_mas = self
                 .net_discharge_mas
                 .saturating_add(current.raw() as i64 * dt as i64);
-            let units_per_percent_milli = config.estimator.capacity_mah as i64
-                * config.parallel_count.max(1) as i64
-                * 3_600_000i64
-                / 100_000i64;
-            if units_per_percent_milli > 0 {
-                let delta = self.integrated_mas / units_per_percent_milli;
-                if delta != 0 {
-                    self.soc = PercentMilli::clamped(self.soc.raw() - delta as i32);
-                    self.integrated_mas -= delta * units_per_percent_milli;
+            // Manual coulomb counting only applies in legacy mode; with
+            // the EKF active its prediction step integrates charge instead
+            // and applying both would double-count.
+            if self.ekf.is_none() {
+                let units_per_percent_milli = config.estimator.capacity_mah as i64
+                    * config.parallel_count.max(1) as i64
+                    * 3_600_000i64
+                    / 100_000i64;
+                if units_per_percent_milli > 0 {
+                    let delta = self.integrated_mas / units_per_percent_milli;
+                    if delta != 0 {
+                        self.soc = PercentMilli::clamped(self.soc.raw() - delta as i32);
+                        self.integrated_mas -= delta * units_per_percent_milli;
+                    }
                 }
             }
         }
 
+        // Continuous EKF correction: voltage feedback operates during
+        // operation, not just at rest, and the filter output is the SoC.
+        if let Some(ekf) = &mut self.ekf
+            && let Some(stats) = collect(frame)
+        {
+            let mean_mv = stats.sum_cell_voltage.raw() / config.series_count.max(1) as i32;
+            ekf.update(current.raw(), mean_mv, now.raw());
+            self.soc = PercentMilli::clamped((ekf.soc() * 100_000.0) as i32);
+        }
+
+        // Rest-OCV correction only runs in legacy mode. With the EKF
+        // active the continuous voltage feedback supersedes it, but the
+        // capacity-learning anchors inside the correction path still need
+        // rest qualification, so those run regardless.
         let magnitude = current.raw().abs();
         if magnitude <= config.estimator.rest_current_threshold.raw() {
             let since = self.rest_since.unwrap_or(now);
             self.rest_since = Some(since);
             if now.raw().saturating_sub(since.raw()) >= config.estimator.rest_time_ms as u64 {
-                self.apply_ocv_correction(config, frame);
+                if self.ekf.is_none() {
+                    self.apply_ocv_correction(config, frame);
+                } else {
+                    self.update_capacity_anchor_only(config, frame);
+                }
             }
         } else {
             self.rest_since = None;
@@ -224,6 +272,20 @@ impl SocEstimator {
         self.capacity_anchor = Some((ocv_soc, self.net_discharge_mas));
     }
 
+    /// EKF-active variant of the rest handler: updates the capacity
+    /// learning anchor without touching the filter-owned SoC.
+    fn update_capacity_anchor_only(&mut self, config: &PackConfig, frame: &MeasurementFrame) {
+        let Some(stats) = collect(frame) else {
+            return;
+        };
+        let average_mv = stats.sum_cell_voltage.raw() / config.series_count as i32;
+        if config.chemistry == Chemistry::Lfp && (3_200..=3_350).contains(&average_mv) {
+            return;
+        }
+        let ocv_soc = lookup_ocv(config.chemistry, MilliVolts(average_mv));
+        self.update_capacity_measurement(config, ocv_soc);
+    }
+
     /// Capacity learned from rest-to-rest measurement, if any qualified
     /// measurement exists yet.
     pub fn measured_capacity_mah(&self) -> Option<u32> {
@@ -267,37 +329,45 @@ fn lookup_table(table: &[(i32, i32)], voltage_mv: i32) -> PercentMilli {
     PercentMilli::clamped(table[table.len() - 1].1)
 }
 
-pub fn lookup_ocv(chemistry: Chemistry, voltage: MilliVolts) -> PercentMilli {
-    const LFP: &[(i32, i32)] = &[
-        (2_500, 0),
-        (3_000, 10_000),
-        (3_200, 20_000),
-        (3_300, 80_000),
-        (3_400, 90_000),
-        (3_500, 96_000),
-        (3_650, 100_000),
-    ];
-    const NMC: &[(i32, i32)] = &[
-        (3_000, 0),
-        (3_300, 10_000),
-        (3_600, 30_000),
-        (3_800, 55_000),
-        (4_000, 85_000),
-        (4_200, 100_000),
-    ];
-    const LIION: &[(i32, i32)] = &[
-        (2_800, 0),
-        (3_200, 10_000),
-        (3_600, 35_000),
-        (3_850, 65_000),
-        (4_050, 90_000),
-        (4_200, 100_000),
-    ];
+/// OCV tables as (voltage mV, SoC percent-milli) pairs, monotonic in both
+/// directions. Module-level so the EKF forward/inverse measurement model
+/// uses exactly the same curve as the rest-correction path.
+pub(crate) const OCV_LFP: &[(i32, i32)] = &[
+    (2_500, 0),
+    (3_000, 10_000),
+    (3_200, 20_000),
+    (3_300, 80_000),
+    (3_400, 90_000),
+    (3_500, 96_000),
+    (3_650, 100_000),
+];
+pub(crate) const OCV_NMC: &[(i32, i32)] = &[
+    (3_000, 0),
+    (3_300, 10_000),
+    (3_600, 30_000),
+    (3_800, 55_000),
+    (4_000, 85_000),
+    (4_200, 100_000),
+];
+pub(crate) const OCV_LIION: &[(i32, i32)] = &[
+    (2_800, 0),
+    (3_200, 10_000),
+    (3_600, 35_000),
+    (3_850, 65_000),
+    (4_050, 90_000),
+    (4_200, 100_000),
+];
+
+pub(crate) fn ocv_table(chemistry: Chemistry) -> &'static [(i32, i32)] {
     match chemistry {
-        Chemistry::Lfp => lookup_table(LFP, voltage.raw()),
-        Chemistry::Nmc => lookup_table(NMC, voltage.raw()),
-        Chemistry::LiIon | Chemistry::Custom => lookup_table(LIION, voltage.raw()),
+        Chemistry::Lfp => OCV_LFP,
+        Chemistry::Nmc => OCV_NMC,
+        Chemistry::LiIon | Chemistry::Custom => OCV_LIION,
     }
+}
+
+pub fn lookup_ocv(chemistry: Chemistry, voltage: MilliVolts) -> PercentMilli {
+    lookup_table(ocv_table(chemistry), voltage.raw())
 }
 
 pub fn power_limits(

@@ -62,6 +62,15 @@ fn base(
             rest_time_ms: 30_000,
             ocv_correction_percent: 10,
             capacity_mah,
+            // EKF on by default: validated against the 2-RC simulator truth
+            // model at 0.3-1.3% RMSE versus 20% for legacy coulomb counting
+            // under realistic sensor offset. EkfParams::default_for scales
+            // with the profile capacity.
+            ekf: Some(crate::ekf::EkfParams::default_for(
+                chemistry,
+                capacity_mah,
+                1,
+            )),
         },
         telemetry: TelemetryConfig {
             base_can_id: 0xB000,

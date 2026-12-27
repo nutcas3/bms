@@ -17,6 +17,7 @@ mod balancing;
 mod charger;
 mod chemistry;
 mod diagnostics;
+mod ekf;
 mod engine;
 mod estimate;
 mod faults;

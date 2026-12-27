@@ -1,5 +1,6 @@
 pub mod afe;
 pub mod cell;
+pub mod ekfval;
 pub mod nvm;
 pub mod pack;
 pub mod record;

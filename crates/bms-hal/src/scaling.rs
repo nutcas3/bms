@@ -66,6 +66,33 @@ impl Default for ZeroCalibration {
     }
 }
 
+/// Computes exp(-x) for x >= 0 without libm: argument halving plus a
+/// 6th-order Taylor series. Accurate to better than 1e-6 relative for
+/// x in [0, 4], covering every dt/tau ratio in estimators and models.
+/// Shared between the core EKF and the simulator cell model so both use
+/// bit-identical relaxation math.
+pub fn exp_neg(x: f32) -> f32 {
+    if x <= 0.0 {
+        return 1.0;
+    }
+    let mut reduced = x;
+    let mut squarings = 0u32;
+    while reduced > 0.25 {
+        reduced *= 0.5;
+        squarings += 1;
+    }
+    let mut term = 1.0f32;
+    let mut sum = 1.0f32;
+    for n in 1..=6u32 {
+        term *= -reduced / n as f32;
+        sum += term;
+    }
+    for _ in 0..squarings {
+        sum *= sum;
+    }
+    sum
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -70,6 +70,11 @@ pub struct EstimatorConfig {
     pub rest_time_ms: u32,
     pub ocv_correction_percent: u32,
     pub capacity_mah: u32,
+    /// When present, SoC estimation runs the 2-RC extended Kalman filter:
+    /// continuous voltage-feedback correction during operation instead of
+    /// rest-only OCV correction. None preserves the legacy coulomb-count
+    /// plus rest-correction behavior exactly.
+    pub ekf: Option<crate::ekf::EkfParams>,
 }
 
 #[derive(Clone, Debug)]

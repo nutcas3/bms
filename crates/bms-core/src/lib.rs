@@ -1,10 +1,14 @@
 #![no_std]
 
+#[cfg(test)]
+extern crate std;
+
 pub mod balance;
 pub mod charger;
 pub mod config;
 pub mod contactor;
 pub mod diagnostics;
+pub mod ekf;
 pub mod engine;
 pub mod estimate;
 pub mod fault;
