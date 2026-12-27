@@ -226,6 +226,16 @@ impl Ekf {
         (self.params.r0_ohm * 1_000.0) as i32
     }
 
+    /// Effective series resistance at the filter's current operating
+    /// temperature in milliohms — the value actually driving the voltage
+    /// prediction, including the temperature scaling. Power-limit
+    /// calculations need this rather than the 25 degC reference: the
+    /// ohmic rise of a cold pack is what the limit must bound.
+    pub fn effective_r0_mohm(&self) -> i32 {
+        let (r0_eff, _, _) = self.effective_resistances();
+        (r0_eff * 1_000.0) as i32
+    }
+
     /// Feeds one measurement sample: pack current in milliamps (positive
     /// discharge), mean cell terminal voltage in millivolts, and the
     /// timestamp. The first sample only initializes timing.

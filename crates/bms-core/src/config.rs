@@ -16,6 +16,16 @@ pub struct ProtectionConfig {
     pub cell_uv_recover: MilliVolts,
     pub max_charge_current: MilliAmps,
     pub max_discharge_current: MilliAmps,
+    /// Per-cell end-of-charge voltage: the charger target is this times
+    /// the series count. Must sit strictly below the overvoltage fault
+    /// threshold — charging regulation is control, not protection, and
+    /// a target at the trip point would use the fault as the feedback
+    /// mechanism (guaranteed nuisance trips at every full charge).
+    pub charge_cell_mv: MilliVolts,
+    /// Termination taper current: end-of-charge completes when the
+    /// fullest cell has reached the target and actual charge current
+    /// has fallen to this level — the standard CV-tail criterion.
+    pub charge_taper_ma: MilliAmps,
     pub max_temp: DeciCelsius,
     pub min_temp: DeciCelsius,
     pub max_cell_delta: MilliVolts,
@@ -140,6 +150,9 @@ impl PackConfig {
             || self.protection.cell_uv_recover <= self.protection.cell_uv
             || self.protection.cell_ov_recover >= self.protection.cell_ov
         {
+            return Err(ConfigError::InvalidVoltageLimits);
+        }
+        if self.protection.charge_cell_mv >= self.protection.cell_ov {
             return Err(ConfigError::InvalidVoltageLimits);
         }
         if self.protection.max_charge_current <= MilliAmps::ZERO

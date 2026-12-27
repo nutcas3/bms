@@ -276,6 +276,84 @@ mod tests {
     }
 
     #[test]
+    fn charge_to_full_terminates_without_overvoltage_fault() {
+        // End-to-end charge cycle driving the engine against the virtual
+        // pack directly, with a CC/CV charger model that obeys the
+        // engine's charger command: constant current until the pack
+        // approaches the target voltage, proportional taper in the CV
+        // region, zero output once the BMS disables the charger.
+        // Validates the termination path against real cell dynamics —
+        // critically that a full charge completes WITHOUT the
+        // overvoltage fault ever tripping. Before the charge-voltage
+        // config existed, the target sat at the fault threshold and
+        // protection was the only thing ending a charge.
+        let config = profiles::synthetic_test();
+        let mut engine = BmsEngine::new(config.clone()).expect("valid profile");
+        let mut afe =
+            crate::afe::SimulatedAfe::new(crate::pack::VirtualPack::from_config(config.clone()));
+        // Nearly full so the test length stays reasonable, with enough
+        // headroom for a real CC phase before the taper region.
+        for cell in afe.pack.cells.iter_mut() {
+            cell.soc = bms_hal::PercentMilli::clamped(95_000);
+        }
+        let target_mv = config.protection.charge_cell_mv.raw() * config.series_count as i32;
+        let dt = 10u64;
+        let mut applied_current = 0i32;
+        let mut saw_charging = false;
+        let mut terminated = false;
+        let mut ov_fault_seen = false;
+        let mut charger_disabled_at_end = false;
+        for step in 0..120_000u32 {
+            let now = step as u64 * dt;
+            let frame = afe.frame(applied_current, now);
+            let command = if now == 20 {
+                BmsCommand::RequestCharge
+            } else {
+                BmsCommand::None
+            };
+            let output = engine.step(&frame, command, Milliseconds(now));
+            if output.state == PackState::Charging {
+                saw_charging = true;
+            }
+            if output.telemetry.faults.0 & 1 != 0 {
+                ov_fault_seen = true;
+            }
+            afe.pack.balancing_mask = output.balancing_mask.clone();
+            afe.pack.step(output.contactor_command, applied_current, dt);
+            // CC/CV charger emulation responding to the engine command.
+            // Real chargers voltage-regulate in the CV region: they hold
+            // the pack terminals at the target voltage and the current
+            // decays on its own as the cells saturate. Modeled as a tight
+            // proportional band — 20 mV of droop across the full current
+            // range — rather than a wide droop, which would pin the pack
+            // below the target forever regardless of saturation.
+            if output.charger_command.enabled {
+                let pack_mv = output.telemetry.pack_voltage.raw();
+                let headroom = target_mv - pack_mv;
+                let limit = output.charger_command.current_limit.raw().min(20_000);
+                applied_current = -(limit as i64 * headroom.clamp(0, 20) as i64 / 20) as i32;
+            } else {
+                applied_current = 0;
+            }
+            if saw_charging && output.state == PackState::Standby {
+                terminated = true;
+                charger_disabled_at_end = !output.charger_command.enabled;
+                break;
+            }
+        }
+        assert!(saw_charging, "the cycle must pass through Charging");
+        assert!(terminated, "the cycle must terminate back to Standby");
+        assert!(
+            charger_disabled_at_end,
+            "termination must disable the charger output"
+        );
+        assert!(
+            !ov_fault_seen,
+            "a full charge must complete without tripping overvoltage protection"
+        );
+    }
+
+    #[test]
     fn charge_scenario_enables_balancing() {
         let rows = scenarios::run_scenario(
             profiles::synthetic_test(),

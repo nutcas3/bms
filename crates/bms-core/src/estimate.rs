@@ -113,6 +113,22 @@ impl SocEstimator {
         }
     }
 
+    /// Best available series-resistance estimate in milliohms at the
+    /// current operating point: the online identification when it has
+    /// produced a value, otherwise the model reference the EKF runs with
+    /// (including its temperature scaling). Power limiting needs a
+    /// resistance from the very first charge — before any identification
+    /// step has occurred — because the ohmic rise of an freshly connected
+    /// charger is instantaneous and scales with exactly this resistance.
+    pub fn effective_resistance(&self) -> Option<MilliOhms> {
+        if self.internal_resistance.is_some() {
+            return self.internal_resistance;
+        }
+        self.ekf
+            .as_ref()
+            .map(|ekf| MilliOhms(ekf.effective_r0_mohm()))
+    }
+
     /// Replaces the state of charge, used when restoring a persisted value
     /// after boot. Integration restarts from this anchor.
     pub fn restore_soc(&mut self, soc: PercentMilli) {
@@ -445,15 +461,26 @@ pub fn power_limits(
                 let sag_limited_ma = discharge_headroom as i64 * 1_000 / r0.raw() as i64;
                 discharge = discharge.min(sag_limited_ma);
             }
-            let charge_headroom = config.protection.cell_ov.raw() - stats.max_cell.raw();
+            // Charge-side rise limiting is rate-aware rather than
+            // absolute: the measured terminal voltage already contains
+            // the ohmic rise of the CURRENT current, so the resistance
+            // margin may only bound the increase from here. As an absolute
+            // limit it double-counts the rise under CV regulation and pins
+            // the equilibrium below the charge target (the cycle never
+            // terminates — reproduced in the simulator); as an increase
+            // limit it correctly constrains the slam transient when a
+            // charger first connects (current zero, full rise budget
+            // available) while never throttling a regulated equilibrium.
+            let charge_headroom = config.protection.charge_cell_mv.raw() - stats.max_cell.raw();
             if charge_headroom <= 0 {
                 charge = 0;
             } else {
-                let rise_limited_ma = charge_headroom as i64 * 1_000 / r0.raw() as i64;
-                charge = charge.min(rise_limited_ma);
+                let rise_budget_ma = charge_headroom as i64 * 1_000 / r0.raw() as i64;
+                let charging_now_ma = frame.current.map(|c| (-c.raw()).max(0) as i64).unwrap_or(0);
+                charge = charge.min(charging_now_ma + rise_budget_ma);
             }
         }
-        let charge_headroom = config.protection.cell_ov.raw() - stats.max_cell.raw();
+        let charge_headroom = config.protection.charge_cell_mv.raw() - stats.max_cell.raw();
         if charge_headroom < 200 {
             charge = charge * charge_headroom.max(0) as i64 / 200;
         }

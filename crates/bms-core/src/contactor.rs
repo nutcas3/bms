@@ -32,6 +32,12 @@ pub struct PrechargeSequencer {
     pub phase: PrechargePhase,
     open_since: Option<Milliseconds>,
     weld_check_pending: bool,
+    /// Timestamp of the most recent close-to-open transition, never
+    /// cleared. A hot DC link is only evidence of a welded contactor
+    /// once the link capacitance has had time to discharge — re-engaging
+    /// within the decay window of a legitimate opening must not trip the
+    /// pre-engagement weld check.
+    last_open_at: Option<Milliseconds>,
 }
 
 impl PrechargeSequencer {
@@ -60,6 +66,7 @@ impl PrechargeSequencer {
             );
             if was_closed && self.open_since.is_none() {
                 self.open_since = Some(now);
+                self.last_open_at = Some(now);
                 self.weld_check_pending = true;
             }
             self.phase = PrechargePhase::Idle;
@@ -91,7 +98,16 @@ impl PrechargeSequencer {
             .or_else(|| collect(frame).map(|stats| stats.sum_cell_voltage));
         let link_voltage = frame.link_voltage.unwrap_or(MilliVolts::ZERO);
 
+        // The pre-engagement weld check is suppressed inside the decay
+        // window after a physical opening: a hot link there is the
+        // capacitance discharging, not welded contacts. First-ever
+        // engagement has no opening history, so a genuinely welded pack
+        // is still caught immediately at startup.
+        let decay_window_over = self.last_open_at.is_none_or(|opened| {
+            now.raw().saturating_sub(opened.raw()) >= config.weld_check_ms as u64
+        });
         if matches!(self.phase, PrechargePhase::Idle)
+            && decay_window_over
             && pack_voltage.is_some_and(|pack| {
                 link_voltage.raw() >= pack.raw() * config.welded_detect_percent as i32 / 100
                     && pack.raw() > 1_000

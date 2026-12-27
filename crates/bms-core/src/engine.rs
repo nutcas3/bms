@@ -41,6 +41,12 @@ pub struct BmsEngine {
     scheduler: FrameScheduler,
     contactor_command: ContactorCommand,
     last_charge_command: bool,
+    /// Recharge inhibit: set when a charge cycle terminates on the CV
+    /// taper, cleared only when the state of charge falls back below
+    /// 95%. Without this hysteresis a connected charger micro-cycles
+    /// the pack around the target voltage — termination, relaxation,
+    /// restart — which ages the cells and never lets the pack rest.
+    charge_inhibited: bool,
     pending_open_since: Option<Milliseconds>,
     command_since: Milliseconds,
     command_initialized: bool,
@@ -70,6 +76,7 @@ impl BmsEngine {
             scheduler,
             contactor_command: ContactorCommand::OPEN,
             last_charge_command: false,
+            charge_inhibited: false,
             pending_open_since: None,
             command_since: Milliseconds::ZERO,
             command_initialized: false,
@@ -237,8 +244,9 @@ impl BmsEngine {
         }
 
         if self.state == PackState::Precharge && sequence.complete && !blocking {
-            self.state = if self.last_charge_command
-                || frame.current.is_some_and(|current| current.raw() < 0)
+            self.state = if !self.charge_inhibited
+                && (self.last_charge_command
+                    || frame.current.is_some_and(|current| current.raw() < 0))
             {
                 PackState::Charging
             } else {
@@ -251,9 +259,7 @@ impl BmsEngine {
             &self.config,
             frame,
             soc,
-            self.estimator
-                .state_of_health(&self.config)
-                .internal_resistance,
+            self.estimator.effective_resistance(),
         );
         if self.state == PackState::FaultLatched || self.faults.prevents_closure() {
             limits = PowerLimits::ZERO;
@@ -404,6 +410,41 @@ impl BmsEngine {
     }
 
     fn transition_state(&mut self, command: BmsCommand, frame: &MeasurementFrame) {
+        // Recharge hysteresis: the inhibit releases only once the pack has
+        // actually discharged meaningfully since the terminated cycle.
+        if self.charge_inhibited && self.estimator.soc().raw() < 95_000 {
+            self.charge_inhibited = false;
+        }
+        // End-of-charge termination. The CV taper criterion: the fullest
+        // cell (not the pack average — imbalance must not overcharge the
+        // rest) has reached the per-cell charge target while the actual
+        // current has fallen below the taper threshold. Without this path
+        // the charger target sits at the top of the pack indefinitely,
+        // floating the cells at maximum voltage for hours — accelerated
+        // aging, and in the worst case the overvoltage fault becoming the
+        // regulation mechanism. Per-cell voltage is the safe reference:
+        // the first full cell ends the cycle, exactly as balancing-aware
+        // chargers are expected to behave.
+        if self.state == PackState::Charging
+            && let Some(stats) = collect(frame)
+            // Voltage tolerance window: exact-target termination is
+            // physically unreachable: diffusion overpotentials, the
+            // charger regulation droop and the limiting feedback loops
+            // all pin the terminal slightly below the target at the
+            // tail of a real CV charge, exactly as they do on cell
+            // gauges in production BMSes (which terminate with a
+            // tolerance window for this reason). 30 mV per cell errs
+            // toward slightly undercharging, the conservative side.
+            && stats.max_cell.raw() >= self.config.protection.charge_cell_mv.raw() - 30
+            && let Some(current) = frame.current
+            && current.raw() > -self.config.protection.charge_taper_ma.raw()
+            && current.raw() < 1_000
+        {
+            self.charge_inhibited = true;
+            self.sequencer.reset();
+            self.contactor_command = ContactorCommand::OPEN;
+            self.state = PackState::Standby;
+        }
         match self.state {
             PackState::Init => {
                 self.state = PackState::SelfTest;
@@ -437,9 +478,10 @@ impl BmsEngine {
                     self.sequencer.reset();
                     self.contactor_command = ContactorCommand::OPEN;
                     self.state = PackState::Standby;
-                } else if command == BmsCommand::RequestCharge
-                    || (self.state == PackState::ActiveDischarge
-                        && frame.current.is_some_and(|current| current.raw() < -1_000))
+                } else if !self.charge_inhibited
+                    && (command == BmsCommand::RequestCharge
+                        || (self.state == PackState::ActiveDischarge
+                            && frame.current.is_some_and(|current| current.raw() < -1_000)))
                 {
                     self.state = PackState::Charging;
                 } else if self.state == PackState::Charging

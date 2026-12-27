@@ -76,7 +76,9 @@ pub fn charger_target(
 ) -> ChargerCommand {
     ChargerCommand {
         enabled,
-        target_voltage: MilliVolts(config.protection.cell_ov.raw() * config.series_count as i32),
+        target_voltage: MilliVolts(
+            config.protection.charge_cell_mv.raw() * config.series_count as i32,
+        ),
         current_limit,
     }
 }

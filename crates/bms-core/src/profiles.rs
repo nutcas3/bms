@@ -25,6 +25,17 @@ fn base(
             cell_uv_recover: MilliVolts(cell_uv + 150),
             max_charge_current: MilliAmps(50_000),
             max_discharge_current: MilliAmps(100_000),
+            // End-of-charge targets sit 50-200 mV below the overvoltage
+            // fault threshold per chemistry: LFP charges to 3.45 against
+            // a 3.65 trip, lithium-ion/NMC to 4.15 against 4.20. Charging
+            // slightly under the absolute maximum also buys cycle life.
+            charge_cell_mv: MilliVolts(if chemistry == Chemistry::Lfp {
+                3_450
+            } else {
+                4_150
+            }),
+            // C/20 taper against the 50 A default limit.
+            charge_taper_ma: MilliAmps(2_500),
             max_temp: DeciCelsius(600),
             min_temp: DeciCelsius(-100),
             max_cell_delta: MilliVolts(300),
