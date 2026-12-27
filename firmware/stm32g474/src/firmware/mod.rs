@@ -189,6 +189,13 @@ async fn main(spawner: Spawner) {
         can::filter::ExtendedFilterSlot::_0,
         can::filter::ExtendedFilter::accept_all_into_fifo1(),
     );
+    // Standard-ID accept-all: UDS diagnostic requests arrive on 11-bit
+    // IDs (0x7E0) — without a matching standard filter the FDCAN global
+    // filter rejects them and the diagnostic endpoint is deaf.
+    can_configurator.properties().set_standard_filter(
+        can::filter::StandardFilterSlot::_0,
+        can::filter::StandardFilter::accept_all_into_fifo0(),
+    );
     can_configurator.set_bitrate(500_000);
     let can_bus = can_configurator.start(can::OperatingMode::NormalOperationMode);
     let (can_tx, can_rx, _) = can_bus.split();

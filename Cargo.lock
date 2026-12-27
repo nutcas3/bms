@@ -120,6 +120,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "bms-bootloader-stm32g474"
+version = "0.1.0"
+dependencies = [
+ "bms-core",
+ "bms-hal",
+ "cortex-m",
+ "cortex-m-rt",
+ "defmt 1.2.0",
+ "defmt-rtt",
+ "embassy-executor",
+ "embassy-stm32",
+ "embassy-time",
+ "embedded-can",
+ "panic-probe",
+]
+
+[[package]]
 name = "bms-core"
 version = "0.1.0"
 dependencies = [

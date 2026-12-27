@@ -147,10 +147,12 @@ pub const MAIN_DRIVE: ContactorDrive = ContactorDrive {
 /// erase granularity (page size in single-bank mode) is 4 KiB. Embassy
 /// flash APIs take offsets relative to the flash base, so these constants
 /// are plain offsets.
-pub const NVM_FLASH_SIZE: u32 = 512 * 1024;
-pub const NVM_PAGE_SIZE: u32 = 4096;
-pub const NVM_SLOT_A_OFFSET: u32 = NVM_FLASH_SIZE - 2 * NVM_PAGE_SIZE;
-pub const NVM_SLOT_B_OFFSET: u32 = NVM_FLASH_SIZE - NVM_PAGE_SIZE;
+// Aliases onto the core layout module — that module is the single
+// source of truth shared with the bootloader and update client.
+pub const NVM_FLASH_SIZE: u32 = bms_core::flash_layout::FLASH_SIZE;
+pub const NVM_PAGE_SIZE: u32 = bms_core::flash_layout::PAGE_SIZE;
+pub const NVM_SLOT_A_OFFSET: u32 = bms_core::flash_layout::NVM_SLOT_A_OFFSET;
+pub const NVM_SLOT_B_OFFSET: u32 = bms_core::flash_layout::NVM_SLOT_B_OFFSET;
 
 const _: () = assert!(
     NVM_SLOT_A_OFFSET.is_multiple_of(NVM_PAGE_SIZE)

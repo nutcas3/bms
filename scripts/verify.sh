@@ -19,19 +19,29 @@ if [ -n "$OVERSIZED" ]; then
     exit 1
 fi
 
-echo "==> cargo test --workspace"
-cargo test --workspace
+echo "==> cargo test --workspace (embedded crates excluded — target-only)"
+# The firmware crates are thumbv7em-only; cargo still builds their
+# dependency graph for host under feature unification, which fails on
+# target-specific linker-section attributes. Host tests cover all
+# hardware-independent logic.
+cargo test --workspace --exclude bms-firmware-stm32g474 --exclude bms-bootloader-stm32g474
 
-echo "==> cargo clippy (host, warnings denied)"
-cargo clippy --workspace --all-targets -- -D warnings
+echo "==> cargo clippy (host, warnings denied; embedded crates excluded)"
+cargo clippy --workspace --all-targets --exclude bms-firmware-stm32g474 --exclude bms-bootloader-stm32g474 -- -D warnings
+echo "==> cargo clippy (embedded target, warnings denied)"
+cargo clippy -p bms-firmware-stm32g474 --target thumbv7em-none-eabihf -- -D warnings
+cargo clippy -p bms-firmware-stm32g474 --target thumbv7em-none-eabihf --features simulated-hardware -- -D warnings
+cargo clippy -p bms-bootloader-stm32g474 --target thumbv7em-none-eabihf -- -D warnings
 
 echo "==> embedded check (thumbv7em-none-eabihf)"
 cargo check -p bms-firmware-stm32g474 --target thumbv7em-none-eabihf
 echo "==> embedded check, simulated-hardware feature"
 cargo check -p bms-firmware-stm32g474 --target thumbv7em-none-eabihf --features simulated-hardware
+cargo check -p bms-bootloader-stm32g474 --target thumbv7em-none-eabihf
 
 echo "==> embedded release build"
 cargo build -p bms-firmware-stm32g474 --target thumbv7em-none-eabihf --release
+cargo build -p bms-bootloader-stm32g474 --target thumbv7em-none-eabihf --release
 
 echo "==> memory budget validation"
 # STM32G474RE budgets: 512 KiB flash, 128 KiB SRAM.

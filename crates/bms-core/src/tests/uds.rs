@@ -253,10 +253,15 @@ fn uds_session_control_extended_then_default() {
 }
 
 #[test]
-fn uds_session_control_rejects_programming_session() {
+fn uds_session_control_accepts_programming_session() {
+    // Programming sessions are the entry point of the firmware-update
+    // pipeline (item 5x-e); the safety-system session remains unsupported.
     let mut server = UdsServer::new();
     let mut backend = MockBackend::new();
     let resp = handle(&mut server, &[0x10, 0x02], &mut backend);
+    assert_eq!(&resp[..2], &[0x50, 0x02]);
+    assert_eq!(server.session(), Session::Programming);
+    let resp = handle(&mut server, &[0x10, 0x04], &mut backend);
     assert_eq!(resp, &[0x7F, 0x10, uds::nrc::SUBFUNCTION_NOT_SUPPORTED]);
 }
 
@@ -274,8 +279,9 @@ fn uds_suppress_bit_silences_positive_response() {
         Session::Extended,
         "service still executes"
     );
-    // Negative responses are never suppressed.
-    let resp = handle(&mut server, &[0x10, 0x82], &mut backend);
+    // Negative responses are never suppressed. 0x84 is the unsupported
+    // safety-system session with the suppress bit set.
+    let resp = handle(&mut server, &[0x10, 0x84], &mut backend);
     assert_eq!(resp[0], 0x7F);
 }
 

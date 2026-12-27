@@ -26,6 +26,7 @@ pub(crate) async fn protection_task(restored: Option<bms_hal::PersistentState>) 
     // — is owned here exclusively.
     let mut isotp = bms_core::isotp::IsoTp::new(UDS_RX_ID as u32, UDS_TX_ID);
     let mut uds_server = bms_core::uds::UdsServer::new();
+    let mut reset_at_ms: Option<u64> = None;
     loop {
         let frame = MEASUREMENTS.receive().await;
         let mut command = BmsCommand::None;
@@ -122,6 +123,23 @@ pub(crate) async fn protection_task(restored: Option<bms_hal::PersistentState>) 
                 None => break,
             }
         }
+
+        // Firmware-update entry: a tester entering the programming
+        // session is a request to reboot into the bootloader. ISO
+        // sequencing demands the positive response first, so the reset
+        // is deferred — the boot flag is written immediately (even a
+        // premature reset then still lands in update mode), and the
+        // system reset fires once the response frames have had time to
+        // emit. The flag is one-shot: the bootloader clears it.
+        if uds_server.session() == bms_core::uds::Session::Programming && reset_at_ms.is_none() {
+            arm_update_boot_flag();
+            reset_at_ms = Some(now_ms + 500);
+        }
+        if let Some(deadline) = reset_at_ms
+            && now_ms >= deadline
+        {
+            cortex_m::peripheral::SCB::sys_reset();
+        }
         check_in(TASK_BIT_PROTECTION);
     }
 }
@@ -193,4 +211,20 @@ fn queue_diag_frame(f: bms_core::isotp::CanFrame) {
             extended: false,
         })
         .ok();
+}
+
+/// Writes the update-request flag into the TAMP backup register. Same
+/// backup-domain access sequence as the bootloader's reader: RTC APB
+/// clock plus the PWR backup-write-enable bit. The register survives
+/// the soft reset, which is exactly what SRAM cannot contractually
+/// guarantee.
+fn arm_update_boot_flag() {
+    use embassy_stm32::pac::{PWR, RCC, TAMP};
+    RCC.apb1enr1().modify(|w| w.set_rtcapben(true));
+    PWR.cr1().modify(|w| w.set_dbp(true));
+    TAMP.bkpr(bms_core::bootflag::FLAG_REGISTER_INDEX)
+        .write_value(embassy_stm32::pac::tamp::regs::Bkpr(
+            bms_core::bootflag::UPDATE_REQUESTED,
+        ));
+    info!("update boot flag armed, reset pending");
 }

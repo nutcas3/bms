@@ -19,6 +19,7 @@ members = [
     "drivers/bms-afe-adbms2950",
     "drivers/bms-afe-bq769x0",
     "firmware/stm32g474",
+    "firmware/stm32g474-bootloader",
 ]
 resolver = "2"
 

@@ -1484,10 +1484,46 @@ reference-validation path used for the BQ769x0 driver. Delivered:
   appearing through UDS readout with correct status bytes, and UDS
   clear-DTC clearing the engine log.
 
-### 5x-e — Bootloader/OTA `[ ]` — future
+### 5x-e — Bootloader/OTA `[x]` — done
 
-DieBieMS-Bootloader + stm32-uds-bootloader references. Flash layout
-implications interact with NVM page allocation — design together.
+DieBieMS-Bootloader + stm32-uds-bootloader references extracted; the
+latter's power-loss testing and boot-jump root-cause analysis shaped
+the design directly. Delivered:
+
+- **Flash layout** (`bms-core/src/flash_layout.rs`, single source of
+  truth): bootloader 32 KiB / metadata page / application 468 KiB /
+  NVM slots preserved outside the update erase range. Application
+  relocated to 0x08009000 via crate-local memory.x; bootloader owns
+  the first 8 pages and is never erased by any update path.
+- **Power-loss ordering** validated against reference hardware tests:
+  metadata erased before the application on download, magic written
+  last in the metadata record, interrupted updates always recover to
+  update mode.
+- **Boot decision**: TAMP backup-register boot flag (contractual
+  across soft resets, unlike SRAM) OR invalid image → update mode;
+  no boot-delay window needed since a corrupted app can't validate
+  anyway. One-shot flag semantics.
+- **Boot jump** implements the reference's root-caused fix: MSP load
+  and branch in one inline-asm block (the compiler epilogue stack
+  read after MSP switch was the reference's multi-week bus fault),
+  VTOR plus barriers, interrupts disabled.
+- **Update pipeline**: UDS services 0x11/0x31/0x34/0x36/0x37 added to
+  the server with default-refusing backend hooks; programming-session
+  gating; the application treats session entry as reboot-into-update
+  (boot flag + deferred reset after the positive response).
+- **Bootloader binary** (firmware/stm32g474-bootloader): 27.8 KiB of
+  the 32 KiB budget, doubleword-aligned flash staging, streaming CRC
+  verification, verify-image routine writing metadata.
+- **Host client** tools/update_client.py mirroring the pipeline over
+  python-can/SocketCAN.
+- Host validation: CRC vectors, metadata round-trips and invalidation
+  cases, transfer-machine sequencing errors, full pipeline end-to-end
+  over mock flash, default-refusal paths. Hardware validation of jump
+  and flash behavior goes on the bench checklist — same status as the
+  rest of the target-only surface.
+- Latent bug fixed along the way: the application never configured a
+  standard-ID CAN filter, so UDS requests at 0x7E0 would have been
+  rejected by the FDCAN on hardware.
 
 ### 5x-f — TI BQ769x0 datasheet acquisition `[user]` — risk closeout
 
@@ -1601,7 +1637,7 @@ would fail or pass corrupt data; pack voltage scaling wrong on BQ.
 | 23 | Item 5x-f TI datasheet decision | — | user decision | **blocked on user** |
 | 24a | Item 5x-c EKF estimation | done | — | **done 2026-12-26, default-enabled** |
 | 24b | Item 5x-d UDS diagnostics | — | ~~blocked on documents~~ | **done** — open-reference validation path, no ISO purchase needed |
-| 24c | Item 5x-e bootloader/OTA | — | explicit user reprioritization | future |
+| 24c | Item 5x-e bootloader/OTA | — | — | **done** |
 | 25 | Hardware validation rows 1-15 | — | physical board | **blocked on hardware** |
 
 ## 9. Open questions for the user
