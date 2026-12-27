@@ -113,6 +113,31 @@ pub(crate) fn forward_ocv(chemistry: Chemistry, soc: f32) -> (f32, f32) {
     (v as f32 / 1_000.0, 0.0)
 }
 
+/// Temperature compensation of cell resistance parameters, estimator
+/// side. Piecewise-linear approximation of the lithium-ion resistance
+/// law: unity at 25 degC, rising steeply toward freezing and below,
+/// falling mildly in the warm direction. Deliberately NOT the same
+/// curve shape as the simulator's truth law (which is exponential) —
+/// validation against a different-shaped compensation measures real
+/// mismatch tracking instead of circular cancellation.
+///
+/// Returns the multiplicative factor for resistance parameters at the
+/// given temperature in deci-celsius.
+pub fn temperature_resistance_factor(deci_c: i16) -> f32 {
+    let t = deci_c as f32 / 10.0;
+    if t >= 25.0 {
+        // Mild warm-side improvement: ~10% per 15 degC above reference,
+        // floored at 0.75 — hot-resistance collapse is not physical.
+        (1.0 - (t - 25.0) * 0.0067).max(0.75)
+    } else {
+        // Cold side: linear in this parameterization — 2x at 0 degC,
+        // 3x at -20 degC, saturating below -30 degC where the curve in
+        // reality steepens further but cells should not be operated
+        // anyway (the BMS undertemperature fault territory).
+        (1.0 + (25.0 - t) * 0.04).min(3.2)
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct Ekf {
     /// State: [soc fraction, v1 volts, v2 volts].
@@ -121,6 +146,10 @@ pub struct Ekf {
     /// through the symmetric update forms below.
     p: [f32; 9],
     params: EkfParams,
+    /// Pack temperature in deci-celsius as last reported to the filter;
+    /// resistance parameters scale from their 25 degC reference values
+    /// by temperature_resistance_factor at use time.
+    temperature_deci_c: i16,
     chemistry: Chemistry,
     last_ms: Option<u64>,
 }
@@ -138,9 +167,30 @@ impl Ekf {
             x: [initial_soc.clamp(0.0, 1.0), 0.0, 0.0],
             p,
             params,
+            temperature_deci_c: 250,
             chemistry,
             last_ms: None,
         }
+    }
+
+    /// Reports the pack temperature driving the resistance compensation.
+    /// Called by the estimator each frame; the factor applies at use
+    /// time so the stored parameters remain 25 degC reference values and
+    /// online R0 adaptation stays commensurable across temperatures.
+    pub fn set_temperature(&mut self, deci_c: i16) {
+        self.temperature_deci_c = deci_c;
+    }
+
+    /// Temperature-adjusted resistance tuple (r0, r1, r2) for use inside
+    /// predict/measure: the filter's effective parameters at the current
+    /// pack temperature.
+    fn effective_resistances(&self) -> (f32, f32, f32) {
+        let factor = temperature_resistance_factor(self.temperature_deci_c);
+        (
+            self.params.r0_ohm * factor,
+            self.params.r1_ohm * factor,
+            self.params.r2_ohm * factor,
+        )
     }
 
     pub fn soc(&self) -> f32 {
@@ -199,8 +249,9 @@ impl Ekf {
         // State propagation: exact discrete RC relaxation driven by the
         // constant current over the interval, plus coulomb counting.
         self.x[0] = (self.x[0] - i * dt_s / (3_600.0 * self.params.capacity_ah)).clamp(0.0, 1.0);
-        self.x[1] = a1 * self.x[1] + self.params.r1_ohm * (1.0 - a1) * i;
-        self.x[2] = a2 * self.x[2] + self.params.r2_ohm * (1.0 - a2) * i;
+        let (_, r1_eff, r2_eff) = self.effective_resistances();
+        self.x[1] = a1 * self.x[1] + r1_eff * (1.0 - a1) * i;
+        self.x[2] = a2 * self.x[2] + r2_eff * (1.0 - a2) * i;
 
         // Covariance propagation P = F P F' + Q with F = diag(1, a1, a2),
         // hand-unrolled for the diagonal transition matrix.
@@ -221,7 +272,8 @@ impl Ekf {
     fn measure(&mut self, i: f32, z_v: f32) {
         let (ocv, docv) = forward_ocv(self.chemistry, self.x[0]);
         let h = [docv, -1.0f32, -1.0f32];
-        let predicted_z = ocv - self.x[1] - self.x[2] - self.params.r0_ohm * i;
+        let (r0_eff, _, _) = self.effective_resistances();
+        let predicted_z = ocv - self.x[1] - self.x[2] - r0_eff * i;
         let y = z_v - predicted_z;
 
         // Current-weighted measurement noise: every model error in the

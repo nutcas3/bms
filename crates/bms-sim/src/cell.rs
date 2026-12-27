@@ -25,7 +25,27 @@ pub struct CellModel {
     v1_uv: i64,
     /// Diffusion overpotential of the second RC pair in microvolts.
     v2_uv: i64,
+    /// Cell temperature in deci-celsius, mirrored from the pack thermal
+    /// model each step — drives the temperature-dependent resistance.
+    pub temperature_deci_c: i16,
     integrated_mas: i64,
+}
+
+/// Temperature dependence of cell resistance. Lithium-ion internal
+/// resistance rises steeply as temperature falls — electrolyte
+/// conductivity drops and charge-transfer kinetics slow — roughly
+/// doubling from 25 degC to freezing and worsening below. Modeled as a
+/// continuous exponential in deci-celsius: factor = exp(K * (250 - T))
+/// with K chosen so 0 degC multiplies resistance by ~1.9x and -20 degC
+/// by ~2.9x, consistent with published cell characterization curves.
+/// Above 25 degC resistance keeps falling gently, as real cells do.
+/// The same factor scales the diffusion resistances R1/R2 — their
+/// temperature sensitivity is comparable or stronger in reality, and
+/// the point of this model is to be a plausible adversary, not a
+/// fitted characterization.
+pub fn resistance_factor(temperature_deci_c: i16) -> f32 {
+    // K = ln(1.9) / 250 deci-degrees below reference ~= 0.00257 per deci-degC
+    exp_neg(0.00257 * (temperature_deci_c as f32 - 250.0))
 }
 
 impl CellModel {
@@ -48,6 +68,7 @@ impl CellModel {
             tau2_ms: 120_000,
             v1_uv: 0,
             v2_uv: 0,
+            temperature_deci_c: 250,
             integrated_mas: 0,
         }
     }
@@ -73,9 +94,11 @@ impl CellModel {
 
     pub fn terminal_voltage(&self, current_ma: i32) -> MilliVolts {
         let ocv = self.open_circuit_voltage().raw() as i64;
-        let sag_mv = current_ma as i64 * self.internal_resistance_mohm as i64 / 1_000;
-        let over_mv = (self.v1_uv + self.v2_uv) / 1_000;
-        MilliVolts((ocv - sag_mv - over_mv).clamp(0, i32::MAX as i64) as i32)
+        let factor = resistance_factor(self.temperature_deci_c);
+        let r0 = self.internal_resistance_mohm as f32 * factor;
+        let sag_mv = current_ma as f32 * r0 / 1_000.0;
+        let over_mv = (self.v1_uv + self.v2_uv) as f32 / 1_000.0;
+        MilliVolts((ocv as f32 - sag_mv - over_mv).clamp(0.0, i32::MAX as f32) as i32)
     }
 
     /// Exact discrete update of the RC overpotentials for a constant
@@ -96,8 +119,14 @@ impl CellModel {
     pub fn step(&mut self, current_ma: i32, balancing: bool, dt_ms: u64) {
         let bleed_ma = if balancing { 50 } else { 0 };
         let total_current = current_ma.saturating_add(bleed_ma);
-        self.v1_uv = Self::relax_rc(self.v1_uv, total_current, self.r1_mohm, self.tau1_ms, dt_ms);
-        self.v2_uv = Self::relax_rc(self.v2_uv, total_current, self.r2_mohm, self.tau2_ms, dt_ms);
+        // Diffusion resistances scale with temperature by the same law
+        // as R0; time constants are left fixed, a documented
+        // simplification of the truth model.
+        let factor = resistance_factor(self.temperature_deci_c);
+        let r1 = (self.r1_mohm as f32 * factor) as i32;
+        let r2 = (self.r2_mohm as f32 * factor) as i32;
+        self.v1_uv = Self::relax_rc(self.v1_uv, total_current, r1, self.tau1_ms, dt_ms);
+        self.v2_uv = Self::relax_rc(self.v2_uv, total_current, r2, self.tau2_ms, dt_ms);
         self.integrated_mas = self
             .integrated_mas
             .saturating_add(total_current as i64 * dt_ms as i64);

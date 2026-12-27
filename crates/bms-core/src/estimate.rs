@@ -204,6 +204,13 @@ impl SocEstimator {
             && let Some(stats) = collect(frame)
         {
             let mean_mv = stats.sum_cell_voltage.raw() / config.series_count.max(1) as i32;
+            // Temperature-compensated resistance baseline: the filter
+            // scales its 25 degC reference parameters by the measured
+            // pack temperature, so the cold-resistance rise is handled
+            // by the model rather than misread as state error.
+            if let Some(mean_temp) = mean_temperature(frame) {
+                ekf.set_temperature(mean_temp.raw());
+            }
             ekf.update(current.raw(), mean_mv, now.raw());
             self.soc = PercentMilli::clamped((ekf.soc() * 100_000.0) as i32);
         }
@@ -235,7 +242,18 @@ impl SocEstimator {
         if self.internal_resistance != resistance_before
             && let (Some(ekf), Some(r)) = (&mut self.ekf, self.internal_resistance)
         {
-            ekf.adapt_r0(r.raw());
+            // The identified resistance is the actual value at the
+            // current temperature; the filter's reference parameters are
+            // 25 degC values scaled at use time. Normalizing here keeps
+            // adaptation commensurable across temperature swings —
+            // otherwise a cold identification would permanently inflate
+            // the reference and double-count the compensation.
+            let factor = mean_temperature(frame)
+                .map(|t| crate::ekf::temperature_resistance_factor(t.raw()))
+                .unwrap_or(1.0)
+                .max(0.5);
+            let normalized = (r.raw() as f32 / factor) as i32;
+            ekf.adapt_r0(normalized);
         }
     }
 
@@ -496,4 +514,17 @@ pub fn power_limits(
             discharge.clamp(0, config.protection.max_discharge_current.raw() as i64) as i32,
         ),
     }
+}
+
+/// Mean of the valid temperature channels in deci-celsius, or None when
+/// no channel is populated. Temperature is a pack-level quantity for
+/// the compensation purpose; per-cell thermal spread is out of scope.
+fn mean_temperature(frame: &MeasurementFrame) -> Option<bms_hal::DeciCelsius> {
+    if frame.temperatures.is_empty() {
+        return None;
+    }
+    let sum: i64 = frame.temperatures.iter().map(|t| t.raw() as i64).sum();
+    Some(bms_hal::DeciCelsius(
+        (sum / frame.temperatures.len() as i64) as i16,
+    ))
 }

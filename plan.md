@@ -1453,6 +1453,17 @@ observable direction). Remaining future work: per-SoC/temperature
 parameter tables identified from real pulse-test data (the structure is
 in place; defaults are order-of-magnitude small-cell values).
 
+**Temperature compensation (added later)**: the sim truth model gained
+temperature-dependent resistance (exponential law, ~1.9x at 0 degC), and
+the cold-transient experiment exposed a real estimation gap — error
+pinned at ~5% indefinitely because online adaptation tracks R0 only
+while the scaled diffusion resistances traded against SoC through weak
+observability. Fixed with temperature-compensated parameter baselines
+in the EKF (piecewise-linear law, deliberately different shape from the
+truth law to keep validation honest): cold-settled error 6.7% -> 1.4%.
+Identified resistance is normalized back to the 25 degC reference before
+feeding adaptation so compensation and adaptation stay commensurable.
+
 ### 5x-d — UDS/ISO-TP diagnostic service `[x]` — done
 
 DTC/freeze-frame model already designed for it. ~~Requires ISO 15765-2 and

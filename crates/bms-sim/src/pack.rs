@@ -80,6 +80,13 @@ impl VirtualPack {
 
     pub fn step(&mut self, command: ContactorCommand, current_ma: i32, dt_ms: u64) {
         self.last_command = command;
+        // Mirror the pack temperature into the cells before stepping so
+        // their temperature-dependent resistances track the thermal
+        // model. All cells share the lumped temperature — per-cell
+        // thermal spread is a documented simplification.
+        for cell in self.cells.iter_mut() {
+            cell.temperature_deci_c = self.temperature_deci_c;
+        }
         for (index, cell) in self.cells.iter_mut().enumerate() {
             cell.step(current_ma, self.balancing_mask.get(index), dt_ms);
         }

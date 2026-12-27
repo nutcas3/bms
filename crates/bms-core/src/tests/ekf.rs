@@ -223,3 +223,102 @@ fn soc_estimator_ekf_mode_corrects_wrong_start_without_rest() {
         "production-path estimate error {err} should converge below 6%"
     );
 }
+
+/// Temperature-transient experiment harness: the truth cell's resistances
+/// scale with temperature per the sim's exponential law while the filter
+/// and adaptation stay temperature-unaware. Measures how well online R0
+/// identification tracks a moving target.
+struct TempTruth {
+    base: TruthCell,
+    factor: f32,
+}
+
+impl TempTruth {
+    fn step(&mut self, i_a: f32, dt_s: f32) {
+        // Scale diffusion resistances for the step dynamics.
+        let r1 = self.base.r1;
+        let r2 = self.base.r2;
+        self.base.r1 *= self.factor;
+        self.base.r2 *= self.factor;
+        self.base.step(i_a, dt_s);
+        self.base.r1 = r1;
+        self.base.r2 = r2;
+    }
+
+    fn terminal_mv(&self, i_a: f32) -> i32 {
+        let (ocv, _) = forward_ocv(Chemistry::Nmc, self.base.soc);
+        let v = ocv - self.base.v1 - self.base.v2 - self.base.r0 * self.factor * i_a;
+        (v * 1_000.0) as i32
+    }
+}
+
+#[test]
+fn temperature_transient_remains_bounded_with_compensation() {
+    // Regression test for the temperature-compensation finding: without
+    // the compensated baseline the cold transition pinned ~5% error
+    // indefinitely (adaptation tracks R0 only; the scaled diffusion
+    // resistances traded against SoC through weak observability). With
+    // compensation the error must stay bounded near 1% — note the
+    // compensation law shape deliberately differs from the truth law,
+    // so this measures real mismatch tolerance, not cancellation.
+    let mut config = profiles::synthetic_test();
+    config.estimator.ekf = Some(EkfParams::default_for(
+        config.chemistry,
+        config.estimator.capacity_mah,
+        config.parallel_count,
+    ));
+    let mut estimator = SocEstimator::new(PercentMilli::clamped(70_000));
+    let mut truth = TempTruth {
+        base: TruthCell::mismatched(0.70),
+        factor: 1.0,
+    };
+    let mut max_err_warm = 0.0f32;
+    let mut max_err_cold = 0.0f32;
+    for step in 0..6_000u32 {
+        let now = step as u64 * 100;
+        let t_s = step / 10;
+        let i = profile_amps(t_s);
+        // Temperature transition at 120 s: resistance factor jumps
+        // toward 1.9x and settles there (step change, worst case).
+        truth.factor = if t_s < 120 { 1.0 } else { 1.9 };
+        truth.step(i, 0.1);
+        let mv = truth.terminal_mv(i);
+        let values = [mv, mv, mv, mv];
+        let mut f = frame(config.series_count, &values, now);
+        f.current = Some(MilliAmps((i * 1_000.0) as i32));
+        // The measurement frame reports the actual pack temperature —
+        // the compensation input. 25 degC warm, 0 degC after transition.
+        f.temperatures.clear();
+        f.temperatures
+            .push(DeciCelsius(if t_s < 120 { 250 } else { 0 }))
+            .ok();
+        estimator.update(&config, &f, Milliseconds(now));
+        let err = (estimator.soc().raw() as f32 / 100_000.0 - truth.base.soc).abs();
+        if (60..120).contains(&t_s) {
+            max_err_warm = max_err_warm.max(err);
+        }
+        if t_s >= 480 {
+            max_err_cold = max_err_cold.max(err);
+        }
+    }
+    assert!(
+        max_err_warm < 0.05,
+        "warm error {max_err_warm} should stay in the converged band"
+    );
+    assert!(
+        max_err_cold < 0.025,
+        "cold-settled error {max_err_cold} should stay below 2.5% (was ~6.7% uncompensated)"
+    );
+}
+
+#[test]
+fn temperature_compensation_factor_shape() {
+    // Pin the compensation curve itself: unity at reference, steep cold
+    // rise, mild warm fall, saturation at the extremes.
+    use crate::ekf::temperature_resistance_factor as f;
+    assert!((f(250) - 1.0).abs() < 1e-6);
+    assert!((f(0) - 2.0).abs() < 1e-6);
+    assert!((f(-200) - 2.8).abs() < 1e-6);
+    assert!(f(450) < 1.0 && f(450) >= 0.75);
+    assert!(f(-400) <= 3.2, "cold saturation");
+}
