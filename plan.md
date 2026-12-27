@@ -1439,12 +1439,19 @@ different generation with no driver crate. **Open user question**:
 does any hardware variant use LTC6803? If no, ignore; if yes, new crate
 `drivers/bms-afe-ltc6803` following the ltc6802 pattern.
 
-### 5x-c — EKF/2-RC estimation upgrade `[ ]` — future
+### 5x-c — EKF/2-RC estimation upgrade `[x]` — done 2026-12-26
 
-Current inverse-OCV + coulomb-counting estimator is adequate for LFP/NMC
-within documented accuracy limits (OCV flat-region SoC uncertainty on LFP).
-EKF upgrade path documented in section 3.2 references; acceptance criteria
-in aqjole/EKF_SoC_Estimator. Do not start without explicit user priority.
+Implemented and default-enabled: state [soc, v1, v2] with exact discrete
+RC relaxation, Joseph-form covariance update, measurement through the
+shared OCV table slope. Validated against a deliberately mismatched 2-RC
+truth model: converges from +20% initial error to ~2% under dynamic load;
+end-to-end sim comparison with 80mA sensor offset gives NMC 0.3% / LFP
+1.3% RMSE versus 20.1% for legacy coulomb counting. Key documented
+finding: noise tuning is load-bearing — overconfident process noise makes
+the overpotential states absorb model error and bias soc (weakly
+observable direction). Remaining future work: per-SoC/temperature
+parameter tables identified from real pulse-test data (the structure is
+in place; defaults are order-of-magnitude small-cell values).
 
 ### 5x-d — UDS/ISO-TP diagnostic service `[ ]` — future
 
@@ -1567,7 +1574,9 @@ would fail or pass corrupt data; pack voltage scaling wrong on BQ.
 | 21 | **Item 15a pinout confirmation** | — | **USER INPUT REQUIRED** | **blocked on user** |
 | 22 | Item 5x-b LTC6803 driver | — | user hardware question | **blocked on user** |
 | 23 | Item 5x-f TI datasheet decision | — | user decision | **blocked on user** |
-| 24 | Items 5x-c/d/e EKF/UDS/OTA | — | explicit user reprioritization | future |
+| 24a | Item 5x-c EKF estimation | done | — | **done 2026-12-26, default-enabled** |
+| 24b | Item 5x-d UDS diagnostics | — | ISO 15765-2/14229 docs not acquired | **blocked on documents** |
+| 24c | Item 5x-e bootloader/OTA | — | explicit user reprioritization | future |
 | 25 | Hardware validation rows 1-15 | — | physical board | **blocked on hardware** |
 
 ## 9. Open questions for the user
