@@ -1453,11 +1453,36 @@ observable direction). Remaining future work: per-SoC/temperature
 parameter tables identified from real pulse-test data (the structure is
 in place; defaults are order-of-magnitude small-cell values).
 
-### 5x-d — UDS/ISO-TP diagnostic service `[ ]` — future
+### 5x-d — UDS/ISO-TP diagnostic service `[x]` — done
 
-DTC/freeze-frame model already designed for it. Requires ISO 15765-2 and
-ISO 14229 references (not acquired). GamzeAkcay/LittleBasdart references
-available.
+DTC/freeze-frame model already designed for it. ~~Requires ISO 15765-2 and
+ISO 14229 references (not acquired).~~ **Resolution**: the paywalled ISO
+documents were not acquired; implementation instead extracted behavioral
+facts (PCI frame formats, timing, service IDs, status-bit semantics) from
+mature open implementations (`can-iso-tp`, `udsoncan`) — the same
+reference-validation path used for the BQ769x0 driver. Delivered:
+
+- `bms-core/src/isotp.rs`: no_std ISO-TP transport — SF/FF/CF/FC encode
+  and decode, reassembly buffer, block-size/STmin flow control, receiver
+  timeouts, sequence-error aborts.
+- `bms-core/src/uds.rs`: UDS service server — DiagnosticSessionControl
+  (0x10) with S3 timeout, ReadDataByIdentifier (0x22), ReadDTCInformation
+  (0x19 subfunctions 01/02/0A), ClearDiagnosticInformation (0x14),
+  TesterPresent (0x3E) with suppress-bit handling, ControlDTCSetting
+  (0x85), negative-response-code generation.
+- `bms-core/src/uds_backend.rs`: engine bridge mapping fault-manager
+  state and the diagnostic log onto the ISO DTC status-byte model — with
+  one real semantic discovery: in this fault model only permanent-latch
+  faults enter the latched set, so the confirmed bit is occurrence-based
+  (stored in the log), which matches ISO semantics better anyway.
+- Firmware integration: standard-ID endpoint 0x7E0/0x7E8, diagnostic
+  frames routed from CAN RX to the protection task (exclusive engine
+  owner), ISO-TP poll pacing per measurement cycle with documented
+  STmin-legality rationale, documented drop semantics for pipelining
+  violations.
+- 26 protocol unit tests plus engine-level integration tests: faults
+  appearing through UDS readout with correct status bytes, and UDS
+  clear-DTC clearing the engine log.
 
 ### 5x-e — Bootloader/OTA `[ ]` — future
 
@@ -1488,7 +1513,7 @@ BQ76920/30/40 datasheets or formally accept the risk in the README.
 | TI BQ76952 TRM | missing — only needed if BQ76952 support added |
 | STM32G474 reference manual + datasheet | **missing** — needed for sleep/wake peripheral details (item 16b) |
 | Elcon charger CAN docs/validated DBC | partially — karlding DBC reference used; flag semantics implemented |
-| ISO 15765-2 / ISO 14229 | missing — only for 5x-d |
+| ISO 15765-2 / ISO 14229 | not needed — 5x-d implemented from open references |
 
 ---
 
@@ -1575,7 +1600,7 @@ would fail or pass corrupt data; pack voltage scaling wrong on BQ.
 | 22 | Item 5x-b LTC6803 driver | — | user hardware question | **blocked on user** |
 | 23 | Item 5x-f TI datasheet decision | — | user decision | **blocked on user** |
 | 24a | Item 5x-c EKF estimation | done | — | **done 2026-12-26, default-enabled** |
-| 24b | Item 5x-d UDS diagnostics | — | ISO 15765-2/14229 docs not acquired | **blocked on documents** |
+| 24b | Item 5x-d UDS diagnostics | — | ~~blocked on documents~~ | **done** — open-reference validation path, no ISO purchase needed |
 | 24c | Item 5x-e bootloader/OTA | — | explicit user reprioritization | future |
 | 25 | Hardware validation rows 1-15 | — | physical board | **blocked on hardware** |
 

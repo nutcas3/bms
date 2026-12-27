@@ -23,6 +23,7 @@ mod estimate;
 mod faults;
 mod persist;
 mod telemetry;
+mod uds;
 
 pub(crate) fn frame(config_cells: usize, voltages: &[i32], now: u64) -> MeasurementFrame {
     let mut frame = MeasurementFrame::new(Milliseconds(now), now as u32);

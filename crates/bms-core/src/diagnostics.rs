@@ -151,4 +151,13 @@ impl DiagnosticLog {
     pub fn occurrence_count(&self, kind: FaultKind) -> u16 {
         self.occurrences[(dtc_code(kind) as usize).min(self.occurrences.len() - 1)]
     }
+
+    /// Clears all freeze frames and occurrence counters, backing the UDS
+    /// ClearDiagnosticInformation service. In-memory only: the persisted
+    /// fault generation keeps monotonic history for warranty analysis.
+    pub fn clear(&mut self) {
+        self.frames = [FreezeFrame::default(); MAX_FREEZE_FRAMES];
+        self.next = 0;
+        self.occurrences = [0; 17];
+    }
 }

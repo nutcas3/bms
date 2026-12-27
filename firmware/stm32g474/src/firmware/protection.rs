@@ -20,6 +20,12 @@ pub(crate) async fn protection_task(restored: Option<bms_hal::PersistentState>) 
     }
     let mut last_persist_ms = 0u64;
     let mut persist_generation = 0u32;
+    // UDS diagnostic endpoint state: ISO-TP transport plus the service
+    // dispatcher. The endpoint lives in this task because the engine —
+    // which the diagnostic backend needs mutable access to for clearing
+    // — is owned here exclusively.
+    let mut isotp = bms_core::isotp::IsoTp::new(UDS_RX_ID as u32, UDS_TX_ID);
+    let mut uds_server = bms_core::uds::UdsServer::new();
     loop {
         let frame = MEASUREMENTS.receive().await;
         let mut command = BmsCommand::None;
@@ -67,6 +73,55 @@ pub(crate) async fn protection_task(restored: Option<bms_hal::PersistentState>) 
             output.charger_command,
             output.newest_dtc,
         );
+
+        // Diagnostic service pump. Request frames arrived since the last
+        // cycle are fed into the transport; completed messages dispatch
+        // through the UDS server over the live engine; response frames
+        // queue into the shared CAN transmit path. Pacing note: transport
+        // poll runs once per measurement cycle (~100 ms), so consecutive
+        // frames of multi-frame responses emit at that cadence — slower
+        // than the advertised STmin=0 is legal (STmin is a minimum), just
+        // not fast. Diagnostic sessions are low-rate by nature.
+        let now_ms = frame.timestamp.raw();
+        uds_server.poll(now_ms);
+        while let Ok(job) = DIAG_FRAMES.try_receive() {
+            let incoming = bms_core::isotp::CanFrame::new(job.id, &job.data);
+            let result = isotp.on_frame(&incoming, now_ms);
+            if let Some(f) = result.frame {
+                queue_diag_frame(f);
+            }
+            if result.event == Some(bms_core::isotp::Event::RxComplete) {
+                let mut response = [0u8; bms_core::isotp::MAX_PAYLOAD];
+                let response_len = {
+                    let mut backend = bms_core::uds_backend::EngineDiagBackend {
+                        engine: &mut engine,
+                        output: &output,
+                    };
+                    uds_server.handle_request(
+                        isotp.rx_payload(),
+                        &mut backend,
+                        now_ms,
+                        &mut response,
+                    )
+                };
+                if response_len > 0 {
+                    // start_send refuses while a previous response is still
+                    // segmenting; the drop is deliberate — a tester
+                    // pipelining requests before the previous response
+                    // completes violates ISO-TP transaction semantics, and
+                    // its response times out at the tester, which retries.
+                    let _ = isotp.start_send(&response[..response_len]);
+                }
+            }
+        }
+        // Pump transmit segmentation: at most a few frames per cycle.
+        for _ in 0..8 {
+            let result = isotp.poll(now_ms);
+            match result.frame {
+                Some(f) => queue_diag_frame(f),
+                None => break,
+            }
+        }
         check_in(TASK_BIT_PROTECTION);
     }
 }
@@ -124,4 +179,18 @@ pub(crate) async fn sleep_supervisor_task() {
         sleep::sleep_until_wake();
         info!("woke from stop1, resuming");
     }
+}
+
+/// Queues one ISO-TP output frame (standard 11-bit ID) into the shared
+/// CAN transmit queue. Drop on full queue is deliberate: the diagnostic
+/// transfer then times out at the tester, which retries — a slow or
+/// missed diagnostic response is never safety-relevant.
+fn queue_diag_frame(f: bms_core::isotp::CanFrame) {
+    CAN_TX_JOBS
+        .try_send(CanJob {
+            id: f.id,
+            data: f.data,
+            extended: false,
+        })
+        .ok();
 }

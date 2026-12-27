@@ -76,10 +76,26 @@ pub(crate) static ENGINE_STATE: AtomicU8 = AtomicU8::new(0);
 pub(crate) static ENTERING_STOP: AtomicBool = AtomicBool::new(false);
 
 /// A queued CAN transmission produced from the engine's frame schedule.
+/// The extended flag selects the identifier format: telemetry uses
+/// 29-bit project IDs, UDS diagnostic responses use standard 11-bit IDs
+/// per ISO-TP normal-addressing convention.
 pub(crate) struct CanJob {
     pub id: u32,
     pub data: [u8; 8],
+    pub extended: bool,
 }
+
+/// UDS diagnostic endpoint identifiers, ISO-TP normal addressing:
+/// tester requests arrive on 0x7E0, the BMS answers on 0x7E8 — the
+/// conventional first-ECU pair in automotive diagnostics.
+pub(crate) const UDS_RX_ID: u16 = 0x7E0;
+
+pub(crate) const UDS_TX_ID: u32 = 0x7E8;
+
+/// Diagnostic request frames forwarded from the CAN receive task to the
+/// protection task, which owns the engine and therefore the diagnostic
+/// backend. Capacity small: diagnostic traffic is transactional.
+pub(crate) static DIAG_FRAMES: Channel<CriticalSectionRawMutex, CanJob, 4> = Channel::new();
 
 /// Multi-task watchdog check-in bitmap. Each periodic task sets its bit
 /// after completing a cycle; the watchdog task only feeds the independent

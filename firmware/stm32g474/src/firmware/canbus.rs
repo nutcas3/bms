@@ -25,6 +25,7 @@ pub(crate) fn queue_scheduled_frames(
                 .try_send(CanJob {
                     id: scheduled.id,
                     data: scheduled.data,
+                    extended: true,
                 })
                 .ok();
         },
@@ -35,7 +36,12 @@ pub(crate) fn queue_scheduled_frames(
 pub(crate) async fn can_tx_task(mut tx: can::CanTx<'static>) {
     loop {
         let job = CAN_TX_JOBS.receive().await;
-        if let Ok(frame) = can::frame::Frame::new_extended(job.id, &job.data) {
+        let frame = if job.extended {
+            can::frame::Frame::new_extended(job.id, &job.data)
+        } else {
+            can::frame::Frame::new_standard(job.id as u16, &job.data)
+        };
+        if let Ok(frame) = frame {
             let _ = tx.write(&frame).await;
         }
         check_in(TASK_BIT_CAN_TX);
@@ -48,7 +54,24 @@ pub(crate) async fn can_rx_task(mut rx: can::CanRx<'static>) {
         match rx.read().await {
             Ok(envelope) => {
                 let data = envelope.frame.data();
-                if let Some(command) = decode_command_frame(data) {
+                // Diagnostic requests (standard 11-bit ID matching the UDS
+                // endpoint) route to the protection task, which owns the
+                // engine and therefore the diagnostic backend.
+                use embedded_can::Id;
+                if let Id::Standard(std) = envelope.frame.id()
+                    && std.as_raw() == UDS_RX_ID
+                {
+                    let mut job_data = [0u8; 8];
+                    let len = data.len().min(8);
+                    job_data[..len].copy_from_slice(&data[..len]);
+                    DIAG_FRAMES
+                        .try_send(CanJob {
+                            id: std.as_raw() as u32,
+                            data: job_data,
+                            extended: false,
+                        })
+                        .ok();
+                } else if let Some(command) = decode_command_frame(data) {
                     info!("can command decoded");
                     HOST_COMMANDS.try_send(command).ok();
                 }

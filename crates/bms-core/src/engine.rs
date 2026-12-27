@@ -111,6 +111,16 @@ impl BmsEngine {
         self.persistence_dirty = false;
     }
 
+    /// State-of-health view of the estimator, for diagnostic readout.
+    pub fn state_of_health(&self) -> crate::estimate::StateOfHealth {
+        self.estimator.state_of_health(&self.config)
+    }
+
+    /// Clears the diagnostic log (UDS ClearDiagnosticInformation).
+    pub fn clear_diagnostics(&mut self) {
+        self.diagnostics.clear();
+    }
+
     pub fn diagnostics(&self) -> &DiagnosticLog {
         &self.diagnostics
     }
