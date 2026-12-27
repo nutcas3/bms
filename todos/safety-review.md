@@ -273,3 +273,45 @@ overshoot across 200k integration steps.
 4. Scenarios absent for pack-OV/pack-UV/cell-imbalance/aux-mismatch as
    dedicated cases — implicit coverage exists, expansion documented
 5. All hardware validation rows in todos/board-validation-checklist.md
+
+## Addendum — firmware update path (post-5x-e review)
+
+The bootloader and update pipeline are safety-relevant surface added
+after the main review. Analysis:
+
+1. **Protection continuity during update**: the device is in update
+   mode only when the application is invalid or update was explicitly
+   requested — in both cases the pack should already be in a safe
+   state because update mode is entered either at bench/service time
+   or after a boot failure where the contactors never close. The
+   bootloader never closes contactors: it owns no contactor GPIO
+   configuration at all, so the pins remain in their reset state
+   (inputs/floating per hardware default). Residual: hardware must
+   ensure contactor drivers are inactive with floating MCU pins —
+   covered by board checklist row 4 indirectly; worth explicit
+   verification on first bring-up.
+2. **Malicious or corrupted image acceptance**: the update path has
+   no authentication — anyone on the CAN bus can reflash the device.
+   This is standard for the reference class (automotive in-bootloader
+   updates typically rely on physical access control plus optional
+   signing). For this product stage the physical-access argument
+   holds (the CAN bus is inside the pack enclosure). If the bus ever
+   becomes externally reachable, image signing becomes a requirement,
+   not an option — documented here so the decision is conscious.
+3. **Bricking analysis**: the bootloader is never erased by any
+   update path (erasure requires either a debug probe or deliberate
+   self-modifying code, neither of which exists in the update path).
+   Every interruption scenario in the reference hardware tests
+   recovered to update mode. The residual untested case — power loss
+   during the three metadata word writes — is covered by write
+   ordering (magic last) as a design property, matching the
+   reference's own residual.
+4. **Partial-transfer exploitation**: block counter validation and
+   the declared-size bound mean a truncated or reordered transfer
+   aborts rather than producing a franken-image; the CRC+metadata
+   gate then independently prevents booting it.
+5. **The 0x85 ControlDTCSetting service** can suppress DTC reporting
+   in extended session — a diagnostic convenience that a hostile or
+   confused tester could use to mask faults. Mitigating fact: DTC
+   *reporting* is not protection — the fault manager acts regardless
+   of what the diagnostic endpoint discloses. No action.

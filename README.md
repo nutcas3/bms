@@ -73,22 +73,42 @@ The important dependency rule is that `bms-core` does not depend on STM32, Embas
 - Debounced protection evaluation for voltage, current, temperature, imbalance, measurement, communication, HVIL, isolation, precharge, and welded-contactor faults.
 - Independent voltage trip/recovery hysteresis.
 - Baseline precharge sequencing and welded-contactor detection.
-- Coulomb counting, rest-OCV correction, simple internal-resistance estimation, and power-limit tapering.
+- Kalman-filter state estimation (2-RC ECM extended Kalman filter, default-enabled): converges from wrong initial SoC in about a minute of dynamic driving where plain coulomb counting cannot, validated at ~0.3% (NMC) / ~1.5% (LFP) RMSE against a strictly richer truth model with sensor imperfections. Includes online internal-resistance identification feeding the filter, and current-weighted measurement noise for robustness against parameter aging.
+- Coulomb counting, rest-OCV correction, capacity learning, and power-limit tapering (legacy estimator remains configurable).
 - Passive balancing mask planning with per-segment and adjacency constraints.
-- Deterministic telemetry frame encoding.
-- Host simulator with injectable precharge, welded-contactor, communication-loss, overvoltage, and undervoltage scenarios.
-- Initial codec-level AFE crates for LTC6802, ADBMS68xx, and BQ769x0.
-- Compileable/linkable Embassy STM32G474 firmware skeleton.
+- Deterministic telemetry frame encoding with DTC broadcast frames.
+- UDS (ISO 14229) diagnostic server over ISO-TP (ISO 15765-2): session control, ReadDataByIdentifier, ReadDTCInformation, ClearDiagnosticInformation, TesterPresent, ControlDTCSetting — on the standard 0x7E0/0x7E8 endpoint.
+- Firmware update pipeline: 32 KiB bootloader plus relocated application, UDS download services (0x34/0x36/0x37/0x31/0x11), power-loss-safe metadata ordering, CRC-verified boot decision, host update client in `tools/update_client.py`.
+- Flash persistence of learned capacity/throughput with double-buffered generational slots.
+- Independent watchdog with per-task check-in and reset-cause readout.
+- STOP1 sleep-mode entry with wake-source arming (charger detect, CAN).
+- Host simulator with injectable precharge, welded-contactor, communication-loss, overvoltage, and undervoltage scenarios; 2-RC cell model with thermal effects.
+- AFE driver crates for LTC6802 (chain, open-wire detection), ADBMS68xx (cell/aux/PWM), ADBMS2950 pack monitor (V1-V10, overcurrent comparators, fault registers), and BQ769x0 (CRC transactions, protection config, coulomb counting).
+- Real acquisition-path firmware wiring (SPI/AFE or feature-gated simulated fallback), both configurations gated in CI.
+- Bit-exact HIL recording/replay tooling (`bms record`) sharing the production frame encoder.
 
 ## Important limitations
 
-The current implementation is intentionally a first architecture iteration:
+**Nothing here is hardware-validated yet.** The verification state is:
+comprehensive host-side testing (unit, integration, scenario sweep,
+transport-level update pipeline) plus compile-clean target builds. Per
+the safety review in `todos/safety-review.md`, the verdict is *go for
+bench bring-up* — the board validation checklist in
+`todos/board-validation-checklist.md` gates first live power-on.
 
-- The STM32G474 firmware still uses placeholder measurement frames rather than a real AFE chain.
-- AFE drivers are not yet validated against physical silicon.
-- The simulator cell model is simplified and not a substitute for measured cell data.
-- SoH estimation, persistent storage, diagnostics, watchdog servicing, charger handshakes, and full CAN command handling are still roadmap items.
-- The detailed remaining-work and external-reference matrix is in [`todos/todo.md`](todos/todo.md).
+- AFE drivers are validated against datasheets and reference
+  implementations, not physical silicon.
+- Pin assignments are documented assumptions pending schematic
+  confirmation (plan item 15a).
+- The BQ769x0 driver's behavioral details rest on a datasheet-derived
+  reference implementation rather than TI's own PDFs (plan item 5x-f).
+- The simulator cell model, though now a 2-RC ECM, is not a substitute
+  for measured cell data; EKF parameters are plausible defaults, not
+  cell-specific characterizations.
+- The Kalman filter compensates sensor offset drift but temperature
+  dependence of cell parameters is not yet characterized.
+- Bootloader jump/flash behavior is validated in design against the
+  reference project's hardware testing but not yet on this board.
 
 ## Host quick start
 
@@ -179,16 +199,50 @@ cargo build
 
 ## Flashing and debugging
 
-The STM32 crate is configured with a `probe-rs` runner for `STM32G474RETx`:
+The firmware uses a bootloader-plus-application layout: the bootloader
+owns the first 32 KiB of flash and the application is linked at
+0x08009000. **Both binaries must be flashed** — the application alone
+does not boot, because nothing valid sits at the reset vector without
+the bootloader. With `probe-rs`:
 
 ```bash
-cd firmware/stm32g474
-cargo run
+python3 tools/deploy_image.py   # prints the exact flash commands
 ```
+
+which extracts the raw application binary, computes the metadata record
+(magic + size + CRC32), and emits the three flash operations: bootloader
+ELF, application binary at 0x08009000, metadata at 0x08008000. The
+metadata step is not optional — without it the bootloader correctly
+refuses to jump, because an image without provenance is
+indistinguishable from a corrupted one. The boot
+decision validates the application image by CRC on every reset and
+falls back to update mode when validation fails, so a device with only
+the bootloader flashed boots into update mode waiting for a download —
+that is the recovery path, not a brick.
+
+## Firmware updates over CAN
+
+Once both binaries are deployed, subsequent updates go over the CAN bus
+without a debug probe:
+
+```bash
+sudo ip link set can0 up type can bitrate 500000
+python3 tools/update_client.py path/to/app-image.bin
+```
+
+The client enters the programming session (the running application
+treats this as a reboot-into-bootloader request), erases only the flash
+the image needs, transfers in flow-controlled blocks, verifies the CRC
+on-device, and resets. Power-loss safety: the image metadata is erased
+before the application region and its magic word written last after
+verification, so an interrupted update always recovers to update mode
+rather than booting a partial image. The raw binary image is the
+application ELF passed through `objcopy -O binary` — it is already
+linked at the correct offset.
 
 This requires:
 
-- a compatible debug probe,
+- a compatible debug probe for the initial deployment,
 - `probe-rs` installed,
 - an actual STM32G474RE board,
 - correct wiring and power configuration.
@@ -233,7 +287,9 @@ Hardware integration still required:
 
 External open-source BMS projects are used as behavioral and architectural references, not as code to copy blindly. Some references are GPL, noncommercial, vendor-controlled, or otherwise license-restricted. Before copying implementation code or deriving close translations, review license compatibility and attribution requirements.
 
-The research matrix and complete implementation roadmap are maintained in [`todos/todo.md`](todos/todo.md).\n\n## Verification
+The research matrix and complete implementation roadmap are maintained in [`todos/todo.md`](todos/todo.md).
+
+## Verification
 
 Run the full gate (formatting, tests, clippy, embedded check/build, memory
 budget, and a sweep of all 72 profile/scenario simulator combinations):
