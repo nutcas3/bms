@@ -135,14 +135,15 @@ impl FlashBackend {
         }
     }
 
-    fn flush_stage(&mut self) {
+    fn flush_stage(&mut self) -> Result<(), u8> {
         if self.staged == 0 {
-            return;
+            return Ok(());
         }
         let absolute = layout::APP_OFFSET + self.staged_offset;
-        let _ = self.flash.blocking_write(absolute, &self.stage);
+        let result = self.flash.blocking_write(absolute, &self.stage);
         self.stage = [0xFF; 8];
         self.staged = 0;
+        result.map_err(|_| uds::nrc::GENERAL_PROGRAMMING_FAILURE)
     }
 }
 
@@ -227,7 +228,7 @@ impl uds::DiagBackend for FlashBackend {
             cursor += take;
             image_offset += take as u32;
             if self.staged == 8 {
-                self.flush_stage();
+                self.flush_stage()?;
             }
         }
         Ok(())
@@ -240,7 +241,7 @@ impl uds::DiagBackend for FlashBackend {
             .map_err(|_| uds::nrc::REQUEST_SEQUENCE_ERROR)?;
         // Flush the tail doubleword with 0xFF padding — padding is
         // outside the CRC-covered size by construction.
-        self.flush_stage();
+        self.flush_stage()?;
         self.pending_size = size;
         self.pending_crc = crc;
         Ok(())

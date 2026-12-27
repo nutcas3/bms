@@ -25,7 +25,10 @@ except ImportError:
 
 RX_ID = 0x7E0  # tester -> bms
 TX_ID = 0x7E8  # bms -> tester
-BLOCK_SIZE = 4096  # bytes per TransferData request, multi-frame ISO-TP
+# Must fit the embedded ISO-TP reassembly buffer: MAX_PAYLOAD (2048)
+# minus the 2-byte service header. Larger blocks are refused with
+# flow-control overflow at the first frame.
+BLOCK_SIZE = 2046
 APP_MAX = 468 * 1024  # bms_core::flash_layout::APP_SIZE — keep in sync
 
 

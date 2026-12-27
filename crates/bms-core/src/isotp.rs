@@ -16,10 +16,13 @@
 //! The endpoint handles one receive and one transmit concurrently, which
 //! covers the diagnostic server use case: request in, response out.
 
-/// Maximum reassembled payload. UDS DTC reports with freeze-frame data
-/// fit comfortably; larger transfers (firmware download) would need a
-/// streaming design instead of a full buffer.
-pub const MAX_PAYLOAD: usize = 256;
+/// Maximum reassembled payload. Sized for the firmware-update pipeline:
+/// TransferData blocks carry up to 2046 image bytes plus the service
+/// header, so blocks never fragment below the ISO-TP layer. The cost is
+/// two buffers per endpoint (rx+tx), 4 KiB total — acceptable on the
+/// G4's 128 KiB SRAM, and the lockstep transfer protocol means only one
+/// transfer exists at a time.
+pub const MAX_PAYLOAD: usize = 2048;
 
 /// Time without an expected frame before a multi-frame transfer aborts.
 /// ISO 15765-2 specifies 1000 ms for N_Bs/N_Cr; implemented as one shared
@@ -144,8 +147,17 @@ impl IsoTp {
     }
 
     /// Completed receive payload, valid after an RxComplete event until
-    /// the next first/single frame arrives.
+    /// the next first/single frame arrives. Returns empty while a
+    /// multi-frame transfer is still in progress: the buffer holds
+    /// partial bytes at full length during reassembly (the total is
+    /// known from the first frame), so exposing it then would hand
+    /// callers a slice of mostly-unwritten garbage.
     pub fn rx_payload(&self) -> &[u8] {
+        if self.rx_state != RxState::Idle || self.rx_total == 0 {
+            return &[];
+        }
+        // After completion the state is Idle with rx_total set; after
+        // abort both are reset together.
         &self.rx_buf[..self.rx_total]
     }
 
@@ -258,6 +270,15 @@ impl IsoTp {
                 }
                 let want = (total - copied).min(7);
                 let available = (frame.len as usize).saturating_sub(1).min(want);
+                if available < want {
+                    // Short consecutive frame mid-stream: ISO-TP requires
+                    // full frames except possibly in the final position,
+                    // and accepting a short one would misalign every
+                    // following byte — silent image corruption during
+                    // firmware update. Aborting is the only safe response.
+                    self.abort_rx();
+                    return Output::event(Event::RxAborted);
+                }
                 self.rx_buf[copied..copied + available].copy_from_slice(&data[1..1 + available]);
                 let copied = copied + available;
                 let next_sn = (next_sn + 1) & 0x0F;

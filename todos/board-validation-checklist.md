@@ -23,3 +23,8 @@ skipped one.
 | 13 | CAN error recovery | bus-off injection | CAN adapter, bus fault injector | recovery without reset, frames resume | open | | |
 | 14 | Thermal test at max balancing | all-cells balancing 30 min | thermal camera | temps within limits, no false faults | open | | |
 | 15 | Charge end-to-end with real charger | connect charger | Elcon or bench supply | taper detection, termination, no nuisance faults | open | | |
+| 16 | Bootloader+app flash deployment | probe-rs flash both ELFs | debugger | device boots app through bootloader jump; note: the app alone no longer boots — it links at 0x08009000 behind the bootloader, so BOTH binaries must be flashed | open | | |
+| 17 | Firmware update end-to-end | tools/update_client.py over CAN | CAN adapter | update completes, verify passes, device resets into new app; repeat 20x per reference methodology | open | | |
+| 18 | Update power-loss scenarios | cable pull during erase/transfer/verify | programmable supply | device always recovers to update mode, next update succeeds — mirrors reference scenarios 1-3 | open | | |
+| 19 | Boot path timing | scope/reset timing | oscilloscope or logic analyzer | boot decision + CRC sweep + jump completes within budget on every reset (validate no perceptible protection gap) | open | | |
+| 20 | UDS diagnostic session on bench | manual ISO-TP requests | CAN adapter | DIDs respond, DTC readout matches induced faults, clear-DTC clears | open | | |

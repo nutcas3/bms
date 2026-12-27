@@ -368,3 +368,149 @@ fn uds_default_backends_refuse_update_services() {
     assert_eq!(&resp[..len], &[0x7F, 0x34, 0x11]);
     drop(backend);
 }
+
+// ---- review regression tests ------------------------------------------------
+
+// The integration-breaking mismatch caught in review: the transfer
+// block size on the host client must fit the reassembly buffer with the
+// service header. Compile-time pin so neither side drifts — the runtime
+// proof is the transport-level pipeline test above.
+const _: () = assert!(crate::isotp::MAX_PAYLOAD >= 2048);
+
+#[test]
+fn isotp_short_consecutive_frame_aborts() {
+    // Mid-stream truncated frames must abort, not silently corrupt.
+    use crate::isotp::{CanFrame, Event, IsoTp};
+    let mut tp = IsoTp::new(0x700, 0x708);
+    // 20-byte message: FF + CFs.
+    let mut ff = [0u8; 8];
+    ff[0] = 0x10;
+    ff[1] = 20;
+    ff[2..8].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+    tp.on_frame(&CanFrame::new(0x700, &ff), 0);
+    // Truncated CF: len nibble valid frame but only 3 payload bytes.
+    let short = CanFrame::new(0x700, &[0x21, 7, 8, 9]);
+    let out = tp.on_frame(&short, 1);
+    assert_eq!(out.event, Some(Event::RxAborted));
+}
+
+// ---- transport-level end-to-end update --------------------------------------
+// This is the test whose absence let the MAX_PAYLOAD/block-size mismatch
+// through review: driving the update through real ISO-TP segmentation on
+// both sides rather than calling the service layer directly.
+
+use crate::isotp::{CanFrame as IsoCanFrame, Event, IsoTp};
+
+/// One lockstep request/response exchange over both transport endpoints.
+/// The bus model is a lossless FIFO; frames emitted by either side feed
+/// the other immediately. Time advances one millisecond per pump step,
+/// which is also what STmin=0 pacing expects.
+fn transact(
+    tester: &mut IsoTp,
+    device: &mut IsoTp,
+    server: &mut UdsServer,
+    backend: &mut FlashBackend,
+    request: &[u8],
+) -> Vec<u8> {
+    assert!(tester.start_send(request), "tester tx must accept");
+    let mut tester_response: Option<Vec<u8>> = None;
+    for step in 0..2000u64 {
+        let now = 1000 + step;
+        // Tester TX pump -> device RX.
+        let out = tester.poll(now);
+        if let Some(f) = out.frame {
+            let result = device.on_frame(&IsoCanFrame::new(0x7E0, &f.data[..f.len as usize]), now);
+            if let Some(df) = result.frame {
+                // Device flow control -> tester.
+                tester.on_frame(&IsoCanFrame::new(0x7E8, &df.data[..df.len as usize]), now);
+            }
+            if result.event == Some(Event::RxComplete) {
+                let mut response = [0u8; crate::isotp::MAX_PAYLOAD];
+                let len = server.handle_request(device.rx_payload(), backend, now, &mut response);
+                if len > 0 {
+                    assert!(device.start_send(&response[..len]), "device tx must accept");
+                }
+            }
+        }
+        // Device TX pump -> tester RX.
+        let out = device.poll(now);
+        if let Some(f) = out.frame {
+            let result = tester.on_frame(&IsoCanFrame::new(0x7E8, &f.data[..f.len as usize]), now);
+            if let Some(tf) = result.frame {
+                // Tester flow control -> device.
+                device.on_frame(&IsoCanFrame::new(0x7E0, &tf.data[..tf.len as usize]), now);
+            }
+            if result.event == Some(Event::RxComplete) {
+                tester_response = Some(tester.rx_payload().to_vec());
+            }
+        }
+        if let Some(resp) = tester_response {
+            return resp;
+        }
+    }
+    panic!("no response within transport budget");
+}
+
+#[test]
+fn transport_level_full_update_pipeline() {
+    // Endpoints cross-connected: device listens on 0x7E0/answers 0x7E8,
+    // tester the mirror image.
+    let mut device = IsoTp::new(0x7E0, 0x7E8);
+    let mut tester = IsoTp::new(0x7E8, 0x7E0);
+    let mut server = UdsServer::new();
+    let mut backend = FlashBackend::new();
+
+    // 3 KiB test image: every TransferData request is a multi-frame
+    // transfer in both directions, exercising segmentation, sequence
+    // numbers, flow control, and reassembly for real.
+    let image: Vec<u8> = (0..3072u32)
+        .map(|i| (i.wrapping_mul(7).wrapping_add(3)) as u8)
+        .collect();
+
+    // 1. Programming session.
+    let r = transact(
+        &mut tester,
+        &mut device,
+        &mut server,
+        &mut backend,
+        &[0x10, 0x02],
+    );
+    assert_eq!(&r[..2], &[0x50, 0x02], "session response {:02x?}", r);
+
+    // 2. RequestDownload.
+    let mut req = vec![0x34, 0x00, 0x40];
+    req.extend_from_slice(&(image.len() as u32).to_be_bytes());
+    let r = transact(&mut tester, &mut device, &mut server, &mut backend, &req);
+    assert_eq!(r[0], 0x74, "download response {:02x?}", r);
+
+    // 3. TransferData in 2046-byte blocks — the exact size the host
+    // client uses, which is what makes this test the regression net for
+    // the buffer-size contract.
+    let mut counter = 0u8;
+    for chunk in image.chunks(2046) {
+        counter = counter.wrapping_add(1);
+        let mut req = vec![0x36, counter];
+        req.extend_from_slice(chunk);
+        let r = transact(&mut tester, &mut device, &mut server, &mut backend, &req);
+        assert_eq!(r, &[0x76, counter], "block {counter} response {:02x?}", r);
+    }
+
+    // 4. TransferExit + verify routine.
+    let r = transact(&mut tester, &mut device, &mut server, &mut backend, &[0x37]);
+    assert_eq!(r, &[0x77], "exit response {:02x?}", r);
+    let r = transact(
+        &mut tester,
+        &mut device,
+        &mut server,
+        &mut backend,
+        &[0x31, 0x01, 0xFF, 0x00],
+    );
+    assert_eq!(r[0], 0x71, "verify response {:02x?}", r);
+
+    // The mock flash must now contain a byte-identical image with valid
+    // metadata — the same evidence the boot decision checks on hardware.
+    assert_eq!(&backend.app_region[..image.len()], &image[..]);
+    let meta = ImageMetadata::parse(&backend.metadata).expect("valid metadata after update");
+    assert_eq!(meta.size as usize, image.len());
+    assert!(verify_image(&backend.app_region, meta.size, meta.crc32));
+}
