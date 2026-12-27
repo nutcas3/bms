@@ -160,6 +160,22 @@ impl Ekf {
         (self.x[1], self.x[2])
     }
 
+    /// Live update of the series-resistance parameter from online
+    /// identification. R0 error directly biases the voltage feedback —
+    /// at 4A a 10 mOhm error is a 40 mV systematic offset misread as soc
+    /// error — so the filter must track the identified value rather than
+    /// trusting factory parameters as cells age or temperature shifts.
+    /// Blended gently (1/4 weight) since identification events are noisy.
+    pub fn adapt_r0(&mut self, identified_mohm: i32) {
+        let target = identified_mohm as f32 / 1_000.0;
+        self.params.r0_ohm = 0.75 * self.params.r0_ohm + 0.25 * target;
+    }
+
+    /// Current series-resistance parameter in milliohms, for diagnostics.
+    pub fn r0_mohm(&self) -> i32 {
+        (self.params.r0_ohm * 1_000.0) as i32
+    }
+
     /// Feeds one measurement sample: pack current in milliamps (positive
     /// discharge), mean cell terminal voltage in millivolts, and the
     /// timestamp. The first sample only initializes timing.
@@ -208,11 +224,22 @@ impl Ekf {
         let predicted_z = ocv - self.x[1] - self.x[2] - self.params.r0_ohm * i;
         let y = z_v - predicted_z;
 
+        // Current-weighted measurement noise: every model error in the
+        // voltage path (r0 misidentification, RC parameter mismatch,
+        // temperature dependence) scales with current magnitude, while at
+        // low current the measurement model is nearly exact. Weighting by
+        // squared C-rate concentrates voltage feedback where it is
+        // trustworthy and prevents heavy-load transients with unconverged
+        // parameters from slamming the estimate into a wrong basin it
+        // cannot leave — the failure mode validated in the aging test.
+        let c_rate = i / self.params.capacity_ah;
+        let r_eff = self.params.r_meas * (1.0 + 25.0 * c_rate * c_rate);
+
         // Innovation variance S = H P H' + R, hand-unrolled scalar.
         let p = self.p;
         let hph =
             docv * docv * p[0] + p[4] + p[8] - 2.0 * docv * p[1] - 2.0 * docv * p[2] + 2.0 * p[7];
-        let s = hph + self.params.r_meas;
+        let s = hph + r_eff;
         if s <= 1e-12 {
             return;
         }
@@ -248,7 +275,7 @@ impl Ekf {
         for row in 0..3 {
             for col in 0..3 {
                 let mpm: f32 = (0..3).map(|j| tmp[row * 3 + j] * m[col * 3 + j]).sum();
-                np[row * 3 + col] = mpm + k[row] * self.params.r_meas * k[col];
+                np[row * 3 + col] = mpm + k[row] * r_eff * k[col];
             }
         }
         for row in 0..3 {

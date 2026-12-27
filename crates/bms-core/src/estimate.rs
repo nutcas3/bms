@@ -49,6 +49,12 @@ pub struct SocEstimator {
     internal_resistance: Option<MilliOhms>,
     last_current: Option<MilliAmps>,
     last_average_voltage: Option<MilliVolts>,
+    /// Count of consecutive samples within 500 mA of one another. A
+    /// resistance measurement is only qualified when the pre-step current
+    /// was steady: the diffusion overpotentials are then at equilibrium
+    /// for the old current, so the first post-step voltage jump is the
+    /// instantaneous R0 response rather than relaxation noise.
+    steady_current_samples: u32,
     charge_throughput_mas: u64,
     discharge_throughput_mas: u64,
     net_discharge_mas: i64,
@@ -70,6 +76,7 @@ impl SocEstimator {
             internal_resistance: None,
             last_current: None,
             last_average_voltage: None,
+            steady_current_samples: 0,
             charge_throughput_mas: 0,
             discharge_throughput_mas: 0,
             net_discharge_mas: 0,
@@ -220,7 +227,16 @@ impl SocEstimator {
             self.rest_since = None;
         }
 
+        let resistance_before = self.internal_resistance;
         self.estimate_resistance(frame, current);
+        // Feed identified resistance into the filter model. Only on
+        // change: adapt_r0 itself blends, and calling it every frame
+        // would compound the blending far beyond its design rate.
+        if self.internal_resistance != resistance_before
+            && let (Some(ekf), Some(r)) = (&mut self.ekf, self.internal_resistance)
+        {
+            ekf.adapt_r0(r.raw());
+        }
     }
 
     fn apply_ocv_correction(&mut self, config: &PackConfig, frame: &MeasurementFrame) {
@@ -300,12 +316,30 @@ impl SocEstimator {
         let avg = MilliVolts(avg_mv);
         if let (Some(last_i), Some(last_v)) = (self.last_current, self.last_average_voltage) {
             let di = current.raw() - last_i.raw();
-            if di.abs() >= 5_000 {
+            // Measurement requires a step large enough for a measurable
+            // voltage jump AND a steady pre-step current (at least three
+            // samples), so the diffusion states were near equilibrium and
+            // the first post-step jump is the instantaneous R0 response.
+            if di.abs() >= 5_000 && self.steady_current_samples >= 3 {
                 let dv = last_v.raw() - avg.raw();
                 let resistance = (dv as i64 * 1_000i64 / di as i64).unsigned_abs() as i32;
-                if (0..10_000).contains(&resistance) {
-                    self.internal_resistance = Some(MilliOhms(resistance));
+                // Plausibility window for small-format lithium cells:
+                // 1-500 milliohms per cell. Rejects artifacts outright.
+                if (1..500).contains(&resistance) {
+                    // Exponential blend at 1/8 weight per qualified sample:
+                    // a single noisy event cannot replace the estimate,
+                    // while aging drift is tracked within minutes of use.
+                    let blended = match self.internal_resistance {
+                        Some(previous) => (previous.raw() as i64 * 7 + resistance as i64) / 8,
+                        None => resistance as i64,
+                    };
+                    self.internal_resistance = Some(MilliOhms(blended as i32));
                 }
+            }
+            if di.abs() <= 500 {
+                self.steady_current_samples = self.steady_current_samples.saturating_add(1);
+            } else {
+                self.steady_current_samples = 0;
             }
         }
         self.last_current = Some(current);

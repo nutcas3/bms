@@ -26,10 +26,15 @@ fn lfp_ocv_table_has_flat_region_anchors() {
 fn internal_resistance_uses_milliohm_scaling() {
     let config = profiles::synthetic_test();
     let mut estimator = SocEstimator::new(PercentMilli::clamped(50_000));
+    // Identification requires a steady pre-step current (3+ samples) so
+    // the jump reflects the instantaneous R0 response: hold zero current
+    // for several samples before applying the load step.
     let values_high = [3_300, 3_300, 3_300, 3_300];
-    let mut f0 = frame(config.series_count, &values_high, 0);
-    f0.current = Some(MilliAmps(0));
-    estimator.update(&config, &f0, Milliseconds(0));
+    for sample in 0..4u64 {
+        let mut f0 = frame(config.series_count, &values_high, sample * 10);
+        f0.current = Some(MilliAmps(0));
+        estimator.update(&config, &f0, Milliseconds(sample * 10));
+    }
 
     let values_low = [3_200, 3_200, 3_200, 3_200];
     let mut f1 = frame(config.series_count, &values_low, 10);

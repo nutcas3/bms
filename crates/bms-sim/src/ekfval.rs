@@ -129,6 +129,69 @@ pub fn frame_current(frame: &MeasurementFrame) -> MilliAmps {
     frame.current.unwrap_or(MilliAmps::ZERO)
 }
 
+/// Validation for online resistance adaptation: truth cells run aged
+/// high resistance (35 mOhm) while the estimator starts at the factory
+/// default (20 mOhm). Returns the post-convergence max soc error and the
+/// final identified resistance. The validation property: WITH working
+/// adaptation the aged-truth error should stay as small as the matched-
+/// parameter baseline; without it the 15 mOhm model error at 8A would be
+/// a 120 mV systematic voltage offset misread as a large soc error.
+pub fn validate_r0_adaptation(seconds: u32) -> (f32, i32) {
+    use bms_core::estimate::SocEstimator as Est;
+
+    let mut config = profiles::synthetic_test();
+    config.chemistry = bms_core::Chemistry::Nmc;
+    config.estimator.ekf = Some(EkfParams::default_for(
+        config.chemistry,
+        config.estimator.capacity_mah,
+        config.parallel_count,
+    ));
+
+    let mut pack = VirtualPack::from_config(config.clone());
+    for cell in pack.cells.iter_mut() {
+        cell.soc = PercentMilli::clamped(70_000);
+        cell.internal_resistance_mohm = 35;
+    }
+
+    let mut estimator = Est::new(PercentMilli::clamped(70_000));
+    let dt_ms = 100u64;
+    let mut max_err = 0.0f32;
+
+    for step in 0..(seconds as u64 * 1_000 / dt_ms) {
+        let now = step * dt_ms;
+        let t_s = (now / 1_000) as u32;
+        // Steady segments with large transitions: every edge is a
+        // qualified >=5A step after a steady precondition.
+        let current_ma = match t_s % 60 {
+            0..=19 => 1_000,
+            20..=39 => 8_000,
+            _ => 100,
+        };
+        pack.step(
+            bms_hal::ContactorCommand {
+                negative_closed: true,
+                precharge_closed: false,
+                main_positive_closed: true,
+            },
+            current_ma,
+            dt_ms,
+        );
+        let frame = pack.measurement_frame(current_ma, now, step as u32);
+        estimator.update(&config, &frame, Milliseconds(now));
+        if t_s >= seconds / 2 {
+            let sum: i64 = pack.cells.iter().map(|c| c.soc.raw() as i64).sum();
+            let truth = sum as f32 / (pack.cells.len().max(1) as f32 * 100_000.0);
+            max_err = max_err.max((estimator.soc().raw() as f32 / 100_000.0 - truth).abs());
+        }
+    }
+    let identified = estimator
+        .state_of_health(&config)
+        .internal_resistance
+        .map(|r| r.raw())
+        .unwrap_or(0);
+    (max_err, identified)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,6 +239,33 @@ mod tests {
             "lfp ekf rmse {} must beat legacy {}",
             report.ekf_rmse,
             report.legacy_rmse
+        );
+    }
+
+    #[test]
+    fn resistance_identification_converges_toward_truth() {
+        // Truth cells at 35 mOhm, factory assumption 20 mOhm: the blended
+        // identification must converge close to truth. Small positive
+        // bias is expected (fast-RC contamination within the first post-
+        // step sample), so accept a window rather than exact equality.
+        let (_, identified) = validate_r0_adaptation(600);
+        assert!(identified > 0, "identification never qualified an event");
+        assert!(
+            (25..=45).contains(&identified),
+            "identified {identified} mOhm should converge near truth 35"
+        );
+    }
+
+    #[test]
+    fn ekf_accuracy_survives_resistance_aging() {
+        // With adaptation the filter must stay accurate even when the
+        // truth resistance is 75% above the factory parameter: the error
+        // budget stays in the same few-percent band as the matched case
+        // rather than blowing up from the 120 mV systematic offset.
+        let (max_err, _) = validate_r0_adaptation(600);
+        assert!(
+            max_err < 0.04,
+            "aged-truth max error {max_err} should stay within 4 points"
         );
     }
 
